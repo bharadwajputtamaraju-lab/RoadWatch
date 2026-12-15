@@ -11,6 +11,7 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.domain.anpr.IndianPlateRegexParser
 import com.roadwatch.app.domain.model.SensitivityLevel
 import com.roadwatch.app.domain.vision.RoadSideReferenceAnalyzer
@@ -21,11 +22,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Dual-purpose low-power CameraX ImageAnalysis pipeline:
- * 1. At 2 FPS (every 500ms): Ego-compensated localized motion/cut-in detection + LHT Road-Side Reference
+ * CameraX ImageAnalysis pipeline:
+ * 1. At 2 FPS (every 500ms): Localized motion detection + LHT Road-Side Reference
  * 2. At ~0.8 FPS (every 1250ms, ONLY while Driving Mode is verified >= 15 km/h or Android Auto):
  *    Live ML Kit Face + Close-Range Indian Plate detection so real road events (unhelmeted rider,
  *    wrong-side approaching plate) auto-register during driving while using ZERO power indoors!
+ *
+ * The internal-testing build disables live face and text recognition. Its optional motion alerts
+ * are neutral scene-change candidates for video review, not traffic-violation inference.
  */
 class CameraMotionAnalyzer(
     private val canAutoTriggerProvider: () -> Boolean,
@@ -39,9 +43,10 @@ class CameraMotionAnalyzer(
         private const val MOTION_INTERVAL_MS = 500L // 2 FPS
         private const val LIVE_AI_INTERVAL_MS = 1_250L // ~0.8 FPS while driving
         private const val LIVE_AI_COOLDOWN_MS = 22_000L
+        private const val NANOS_PER_MILLISECOND = 1_000_000L
     }
 
-    private val detector = VisualMotionDetector()
+    private val detector = VisualMotionDetector(candidateOnlyMode = BuildConfig.INTERNAL_TESTING)
     private val gridBuffer = ByteArray(VisualMotionDetector.GRID_W * VisualMotionDetector.GRID_H)
 
     private val textRecognizer by lazy {
@@ -94,6 +99,7 @@ class CameraMotionAnalyzer(
     }
 
     fun close() {
+        if (BuildConfig.INTERNAL_TESTING) return
         runCatching { textRecognizer.close() }
         runCatching { faceDetector.close() }
     }
@@ -107,7 +113,24 @@ class CameraMotionAnalyzer(
             snapReq.onCaptured(saved)
         }
 
-        val now = System.currentTimeMillis()
+        if (BuildConfig.INTERNAL_TESTING && !isEnabled) {
+            detector.reset()
+            image.close()
+            return
+        }
+
+        val internalDrivingArmed = if (BuildConfig.INTERNAL_TESTING) canAutoTriggerProvider() else null
+        if (BuildConfig.INTERNAL_TESTING && internalDrivingArmed != true) {
+            detector.reset()
+            image.close()
+            return
+        }
+
+        val now = if (BuildConfig.INTERNAL_TESTING) {
+            image.imageInfo.timestamp / NANOS_PER_MILLISECOND
+        } else {
+            System.currentTimeMillis()
+        }
         val motionDue = (now - lastMotionTimeMs) >= MOTION_INTERVAL_MS
         if (!motionDue) {
             image.close()
@@ -146,9 +169,10 @@ class CameraMotionAnalyzer(
             val roadSide = RoadSideReferenceAnalyzer.estimateFromLumaGrid(gridBuffer, heading, hasHeading)
             onRoadSideUpdated(roadSide)
 
+            val isDrivingArmed = internalDrivingArmed ?: (isEnabled && canAutoTriggerProvider())
+
             // Only evaluate auto-capture triggers when Driving Mode is verified (never indoors!)
-            val drivingArmed = isEnabled && canAutoTriggerProvider()
-            if (drivingArmed) {
+            if (isDrivingArmed) {
                 val alert = detector.onLumaGrid(gridBuffer, now)
                 if (alert != null) {
                     onMotionAlert(alert)
@@ -158,7 +182,8 @@ class CameraMotionAnalyzer(
             }
 
             // 2. Live 0.8 FPS ML Kit Road Violation Check (ONLY when driving >= 15 km/h or Android Auto)
-            val canRunLiveAi = drivingArmed &&
+            val canRunLiveAi = !BuildConfig.INTERNAL_TESTING &&
+                isDrivingArmed &&
                 (now - lastLiveAiTimeMs) >= LIVE_AI_INTERVAL_MS &&
                 (lastLiveAiTriggerMs == Long.MIN_VALUE || (now - lastLiveAiTriggerMs) >= LIVE_AI_COOLDOWN_MS) &&
                 aiBusy.compareAndSet(false, true)

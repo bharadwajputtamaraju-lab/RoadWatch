@@ -53,10 +53,15 @@ enum class ViolationType(
         displayName = "Illegal Parking / Blocking Emergency",
         mvActSection = "MV Act Sec. 122 / 194E",
         fineRangeInr = "₹500–₹10,000"
+    ),
+    UNREVIEWED(
+        displayName = "Unreviewed event",
+        mvActSection = "",
+        fineRangeInr = ""
     );
 
     val reportLabel: String
-        get() = "$displayName ($mvActSection)"
+        get() = if (mvActSection.isBlank()) displayName else "$displayName ($mvActSection)"
 
     companion object {
         fun fromDisplayName(value: String): ViolationType =

@@ -10,6 +10,7 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -17,6 +18,8 @@ import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.roadwatch.app.domain.model.TelemetrySnapshot
+import com.roadwatch.app.BuildConfig
+import com.roadwatch.app.domain.telemetry.SpeedMeasurement
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -186,8 +189,20 @@ class TelemetryTracker(private val context: Context) {
         clockJob = null
     }
 
-    fun currentSnapshot(): TelemetrySnapshot =
-        _telemetry.value.copy(timestampMillis = System.currentTimeMillis())
+    fun currentSnapshot(): TelemetrySnapshot {
+        val snapshot = _telemetry.value.copy(timestampMillis = System.currentTimeMillis())
+        return if (BuildConfig.INTERNAL_TESTING) refreshSpeedAge(snapshot) else snapshot
+    }
+
+    private fun refreshSpeedAge(snapshot: TelemetrySnapshot): TelemetrySnapshot {
+        val location = lastValidLocation ?: return snapshot.copy(hasSpeed = false, speedAgeMillis = null)
+        val age = SpeedMeasurement.ageMillis(location.elapsedRealtimeNanos, SystemClock.elapsedRealtimeNanos())
+        val speed = location.speed * 3.6f
+        return snapshot.copy(
+            hasSpeed = SpeedMeasurement.isUsable(location.hasSpeed(), speed, age),
+            speedAgeMillis = age
+        )
+    }
 
     fun updateRoadSideReference(reference: String) {
         if (reference.isBlank()) return
@@ -240,6 +255,9 @@ class TelemetryTracker(private val context: Context) {
         }
 
     private fun updateClockAndDeadReckoning(nowMs: Long) {
+        if (BuildConfig.INTERNAL_TESTING) {
+            _telemetry.update { refreshSpeedAge(it) }
+        }
         val lastLoc = lastValidLocation
         if (lastLoc == null || lastValidFixMillis == 0L) {
             if (screenInteractive) {
@@ -248,7 +266,12 @@ class TelemetryTracker(private val context: Context) {
             return
         }
 
-        val staleSec = ((nowMs - lastValidFixMillis) / 1000L).coerceAtLeast(0L)
+        val staleSec = if (BuildConfig.INTERNAL_TESTING) {
+            (SpeedMeasurement.ageMillis(lastLoc.elapsedRealtimeNanos, SystemClock.elapsedRealtimeNanos())
+                ?: Long.MAX_VALUE) / 1000L
+        } else {
+            ((nowMs - lastValidFixMillis) / 1000L).coerceAtLeast(0L)
+        }
         if (activePowerMode == GpsPowerMode.DRIVING_ACTIVE && staleSec >= 15L) {
             enableOfflineGnssFallbackIfNeeded()
         }
@@ -289,6 +312,14 @@ class TelemetryTracker(private val context: Context) {
 
     private fun handleLocationUpdate(location: Location) {
         val now = System.currentTimeMillis()
+        val age = if (BuildConfig.INTERNAL_TESTING) {
+            SpeedMeasurement.ageMillis(location.elapsedRealtimeNanos, SystemClock.elapsedRealtimeNanos())
+        } else null
+        if (BuildConfig.INTERNAL_TESTING &&
+            (age == null || age > SpeedMeasurement.MAX_AGE_MILLIS ||
+                (lastValidLocation != null &&
+                    location.elapsedRealtimeNanos <= lastValidLocation!!.elapsedRealtimeNanos))
+        ) return
         lastValidLocation = Location(location)
         lastValidFixMillis = now
 
@@ -298,7 +329,11 @@ class TelemetryTracker(private val context: Context) {
         }
 
         val accuracyM = if (location.hasAccuracy()) location.accuracy else 999f
-        val speedKmh = if (location.hasSpeed() && accuracyM <= 25f) {
+        val speedKmh = if (BuildConfig.INTERNAL_TESTING) {
+            if (SpeedMeasurement.isUsable(location.hasSpeed(), location.speed * 3.6f, age)) {
+                location.speed * 3.6f
+            } else 0f
+        } else if (location.hasSpeed() && accuracyM <= 25f) {
             (location.speed * 3.6f).coerceAtLeast(0f)
         } else {
             0f
@@ -312,7 +347,7 @@ class TelemetryTracker(private val context: Context) {
             } else {
                 current.address
             }
-            current.copy(
+            val updated = current.copy(
                 latitude = location.latitude,
                 longitude = location.longitude,
                 accuracyMeters = accuracyM,
@@ -325,6 +360,19 @@ class TelemetryTracker(private val context: Context) {
                 hasLocationFix = true,
                 isEstimatedOffline = false
             )
+            if (BuildConfig.INTERNAL_TESTING) updated.copy(
+                lastFixTimestampMillis = location.time,
+                hasSpeed = SpeedMeasurement.isUsable(location.hasSpeed(), location.speed * 3.6f, age),
+                speedAgeMillis = age,
+                speedAccuracyMetersPerSecond = if (location.hasSpeedAccuracy() &&
+                    location.speedAccuracyMetersPerSecond.isFinite() &&
+                    location.speedAccuracyMetersPerSecond >= 0f
+                ) location.speedAccuracyMetersPerSecond else null,
+                locationAccuracyMeters = if (location.hasAccuracy() && location.accuracy.isFinite() &&
+                    location.accuracy >= 0f
+                ) location.accuracy else null,
+                fixProvider = location.provider
+            ) else updated
         }
 
         if (ecoModeEnabled) return

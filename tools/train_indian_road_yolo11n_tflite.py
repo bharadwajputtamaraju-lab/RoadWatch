@@ -3,7 +3,8 @@ RoadWatch by CivicDrive Labs — Indian Road YOLOv11n INT8 TFLite Training & Exp
 ===========================================================================================
 Run on Google Colab (T4/L4 GPU, Python 3.10/3.11) to fine-tune open-source Ultralytics YOLOv11n
 on Indian traffic datasets (IIIT-H Indian Driving Dataset + Indian Helmet / Plate / Pothole sets)
-and export a ~3.2 MB INT8 quantized `.tflite` drop-in model for RoadWatch.
+and export an INT8 quantized `.tflite` candidate for evaluation. The exported file is not a
+drop-in RoadWatch model until its contract has been validated against the app's runtime.
 
 Usage (Colab):
   !pip install -q ultralytics>=8.3.0 tensorflow>=2.16.0 onnx>=1.16.0 onnx2tf
@@ -22,6 +23,14 @@ Recommended Unified Dataset Classes (`idd_roadwatch.yaml`):
   9: traffic_light_red
   10: traffic_light_green
   11: pothole
+
+Before any app integration, validate the exported model's input/output contract and required
+metadata, map dataset class indices/names to an explicitly approved runtime class allowlist, and
+confirm the app's runtime decoder supports the export's output format. Evaluate representative
+INT8 accuracy (including on target devices) and review the licenses/terms for the base weights,
+datasets, and resulting model. MediaPipe ObjectDetector IMAGE requires a compatible task/model
+contract; an arbitrary YOLO TFLite export is not interchangeable and IMAGE mode does not produce
+track IDs or speed.
 """
 
 import argparse
@@ -73,7 +82,13 @@ def main() -> None:
         nms=True,
     )
     print(f"[RoadWatch] Export complete: {exported}")
-    print("[RoadWatch] Copy the *_int8.tflite file into app/src/main/assets/models/ to deploy on-device.")
+    print("[RoadWatch] This export is a candidate artifact, not a drop-in app model.")
+    print("[RoadWatch] Before integration, validate model I/O and required metadata against the")
+    print("[RoadWatch] runtime decoder; map class indices/names to an approved runtime allowlist;")
+    print("[RoadWatch] evaluate representative INT8 accuracy on target devices; and review licenses")
+    print("[RoadWatch] for the base weights, datasets, and resulting model.")
+    print("[RoadWatch] MediaPipe ObjectDetector IMAGE expects a compatible task/model contract;")
+    print("[RoadWatch] arbitrary YOLO TFLite exports are not interchangeable.")
 
 
 if __name__ == "__main__":

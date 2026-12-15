@@ -77,6 +77,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.domain.model.Incident
 import com.roadwatch.app.domain.model.IncidentStatus
 import com.roadwatch.app.domain.model.ProcessingProgress
@@ -533,7 +534,7 @@ private fun RawDriveChunkCard(
                     )
 
                     val speedNote = if (chunk.peakSpeedKmh >= 1f) {
-                        "Peak ${chunk.peakSpeedKmh.roundToInt()} km/h"
+                        if (BuildConfig.INTERNAL_TESTING) "Speed unverified" else "Peak ${chunk.peakSpeedKmh.roundToInt()} km/h"
                     } else {
                         "Stationary / Slow"
                     }
@@ -614,7 +615,7 @@ private fun RawChunkInspectorDialog(
     }
 
     val syncedTelemetry = remember(sidecarSamples, currentPosMs) {
-        TelemetrySidecarStore.lookupAtOffset(sidecarSamples, currentPosMs)
+        TelemetrySidecarStore.lookupAtOffset(sidecarSamples, currentPosMs, strict = BuildConfig.INTERNAL_TESTING)
     }
 
     Dialog(
@@ -670,7 +671,8 @@ private fun RawChunkInspectorDialog(
                         .background(colors.surfaceVariant)
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    val speedStr = syncedTelemetry?.let { "${it.speedKmh.roundToInt()} km/h" } ?: "-- km/h"
+                    val speedStr = syncedTelemetry?.takeIf { !BuildConfig.INTERNAL_TESTING || it.hasSpeed }
+                        ?.let { "${it.speedKmh.roundToInt()} km/h" } ?: "-- km/h"
                     val gpsStr = if (syncedTelemetry != null && (syncedTelemetry.latitude != 0.0 || syncedTelemetry.longitude != 0.0)) {
                         String.format(Locale.US, "%.4f, %.4f", syncedTelemetry.latitude, syncedTelemetry.longitude)
                     } else {
@@ -893,7 +895,7 @@ private fun IncidentHistoryCard(
             Spacer(modifier = Modifier.height(8.dp))
             Button(
                 onClick = onQuickWhatsApp,
-                enabled = !isPreparingReport,
+                enabled = !BuildConfig.INTERNAL_TESTING && !isPreparingReport,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(38.dp),

@@ -9,8 +9,11 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.StatFs
+import android.util.Log
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.domain.telemetry.TelemetrySidecarStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -47,6 +50,13 @@ class RollingBufferManager(private val context: Context) {
         const val SEGMENT_DURATION_MS = 120_000L // Crash-safe 2-minute continuous chunks
         private const val MIN_FREE_DISK_RESERVE_BYTES = 500L * 1024L * 1024L // Keep >= 500 MB free
         private const val PINNED_PREFIX = "pinned_"
+        private const val TAG = "RollingBufferManager"
+
+        internal fun segmentsThroughEvent(segments: List<File>, event: File?): List<File> {
+            if (event == null) return segments
+            val index = segments.indexOfFirst { it.absolutePath == event.absolutePath }
+            return if (index >= 0) segments.take(index + 1) else emptyList()
+        }
 
         /**
          * Safely migrates `.mp4`, `.jsonl`, and `.scanned` files from a legacy cache directory
@@ -140,11 +150,11 @@ class RollingBufferManager(private val context: Context) {
         return File(bufferDir, "chunk_$timestamp.mp4")
     }
 
-    fun registerCompletedSegment(segmentFile: File, maxRingSizeGb: Int = 4) {
+    fun registerCompletedSegment(segmentFile: File, maxRingSizeGb: Int = 4, activeFile: File? = null) {
         if (segmentFile.exists() && segmentFile.length() > 1024L) {
             completedSegments.add(segmentFile)
         }
-        enforceRingBudget(maxRingSizeGb = maxRingSizeGb, activeFile = null)
+        enforceRingBudget(maxRingSizeGb = maxRingSizeGb, activeFile = activeFile)
     }
 
     /**
@@ -164,6 +174,7 @@ class RollingBufferManager(private val context: Context) {
             if (totalBytes <= maxBytes && freeDisk >= MIN_FREE_DISK_RESERVE_BYTES) break
             if (activeFile != null && mp4.absolutePath == activeFile.absolutePath) continue
             if (mp4.name.startsWith(PINNED_PREFIX)) continue
+            if (BuildConfig.INTERNAL_TESTING && InternalEventRetention.isHeld(mp4, System.currentTimeMillis())) continue
 
             val size = mp4.length()
             deleteChunkAndSidecars(mp4)
@@ -174,7 +185,9 @@ class RollingBufferManager(private val context: Context) {
 
         // Remove any orphaned sidecar/marker files whose MP4 no longer exists
         bufferDir.listFiles()?.forEach { f ->
-            if (f.extension == "jsonl" || f.extension == "scanned") {
+            if (f.extension == "jsonl" || f.extension == "scanned" ||
+                (BuildConfig.INTERNAL_TESTING && f.extension in setOf("scan-failed", "event-held"))
+            ) {
                 val matchingMp4 = File(bufferDir, "${f.nameWithoutExtension}.mp4")
                 if (!matchingMp4.exists()) f.delete()
             }
@@ -204,6 +217,16 @@ class RollingBufferManager(private val context: Context) {
         return if (chunkFile.renameTo(pinnedMp4)) {
             if (oldSidecar.exists()) oldSidecar.renameTo(newSidecar)
             if (oldScanned.exists()) oldScanned.renameTo(newScanned)
+            if (BuildConfig.INTERNAL_TESTING) {
+                val hold = InternalEventRetention.markerFor(chunkFile)
+                if (hold.exists() && !hold.renameTo(InternalEventRetention.markerFor(pinnedMp4))) {
+                    Log.w(TAG, "Pinned chunk event-retention marker could not be moved.")
+                }
+                val failure = InternalScanFailureStore.markerFor(chunkFile)
+                if (failure.exists() && !failure.renameTo(InternalScanFailureStore.markerFor(pinnedMp4))) {
+                    Log.w(TAG, "Pinned chunk scan-failure marker could not be moved.")
+                }
+            }
             completedSegments.remove(chunkFile)
             completedSegments.add(pinnedMp4)
             pinnedMp4
@@ -217,6 +240,10 @@ class RollingBufferManager(private val context: Context) {
      * by the background violation AI yet, oldest first (so they are scanned before rollover!).
      */
     fun unpinChunk(chunkFile: File): File {
+        if (BuildConfig.INTERNAL_TESTING) {
+            val hold = InternalEventRetention.markerFor(chunkFile)
+            if (hold.exists() && !hold.delete()) Log.w(TAG, "Could not release raw event hold.")
+        }
         if (!chunkFile.exists() || !chunkFile.name.startsWith(PINNED_PREFIX)) return chunkFile
         val parentDir = chunkFile.parentFile ?: bufferDir
         val unpinnedName = chunkFile.name.removePrefix(PINNED_PREFIX)
@@ -228,6 +255,12 @@ class RollingBufferManager(private val context: Context) {
         return if (chunkFile.renameTo(unpinnedMp4)) {
             if (oldSidecar.exists()) oldSidecar.renameTo(newSidecar)
             if (oldScanned.exists()) oldScanned.renameTo(newScanned)
+            if (BuildConfig.INTERNAL_TESTING) {
+                val failure = InternalScanFailureStore.markerFor(chunkFile)
+                if (failure.exists() && !failure.renameTo(InternalScanFailureStore.markerFor(unpinnedMp4))) {
+                    Log.w(TAG, "Unpinned chunk scan-failure marker could not be moved.")
+                }
+            }
             completedSegments.remove(chunkFile)
             completedSegments.add(unpinnedMp4)
             unpinnedMp4
@@ -277,7 +310,8 @@ class RollingBufferManager(private val context: Context) {
                     startTimeMs = startTimeMs,
                     durationMs = durationMs,
                     sizeBytes = file.length(),
-                    isPinned = file.name.startsWith(PINNED_PREFIX),
+                    isPinned = file.name.startsWith(PINNED_PREFIX) ||
+                        (BuildConfig.INTERNAL_TESTING && InternalEventRetention.isHeld(file, System.currentTimeMillis())),
                     isScanned = TelemetrySidecarStore.scannedMarkerFor(file).exists(),
                     isActivelyRecording = isLive,
                     peakSpeedKmh = peakSpeed,
@@ -366,7 +400,8 @@ class RollingBufferManager(private val context: Context) {
      */
     suspend fun lockIncidentSegments(
         justFinishedSegment: File?,
-        targetDurationMs: Long = 35_000L
+        targetDurationMs: Long = 35_000L,
+        onPreservedSources: (List<File>) -> Unit = {}
     ): File? =
         withContext(Dispatchers.IO) {
             migrateLegacyCacheBufferIfNeeded()
@@ -381,6 +416,7 @@ class RollingBufferManager(private val context: Context) {
             val allCompleted = listAllBufferMp4s()
                 .filter { it.length() > 1024L }
                 .sortedBy { it.lastModified() }
+                .let { if (BuildConfig.INTERNAL_TESTING) segmentsThroughEvent(it, justFinishedSegment) else it }
 
             if (allCompleted.isEmpty()) return@withContext null
 
@@ -395,33 +431,71 @@ class RollingBufferManager(private val context: Context) {
                 val startUs = ((latestDurationMs - targetDurationMs).coerceAtLeast(0L)) * 1000L
                 val endUs = latestDurationMs * 1000L
                 if (VideoClipTrimmer.trimSubClip(latest, destination, startUs, endUs)) {
+                    if (BuildConfig.INTERNAL_TESTING) onPreservedSources(listOf(latest))
                     return@withContext destination
                 }
-                latest.copyTo(destination, overwrite = true)
+                copyIncidentWithSidecar(latest, destination)
+                if (BuildConfig.INTERNAL_TESTING) onPreservedSources(listOf(latest))
                 return@withContext destination
             }
 
             val toMerge = allCompleted.takeLast(2)
             if (toMerge.size == 2) {
                 val mergedTmp = File(incidentsDir, "merged_tmp_${System.currentTimeMillis()}.mp4")
-                val mergedOk = runCatching { mergeMp4Segments(toMerge, mergedTmp) }.getOrDefault(false)
+                val mergedOk = if (BuildConfig.INTERNAL_TESTING) {
+                    try {
+                        mergeMp4Segments(toMerge, mergedTmp)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Could not merge ring segments; using latest segment.", error)
+                        false
+                    }
+                } else runCatching { mergeMp4Segments(toMerge, mergedTmp) }.getOrDefault(false)
                 if (mergedOk && mergedTmp.exists() && mergedTmp.length() > 1024L) {
                     val totalDurMs = readDurationMs(mergedTmp)
                     val trimStartUs = ((totalDurMs - targetDurationMs).coerceAtLeast(0L)) * 1000L
                     val trimmed = VideoClipTrimmer.trimSubClip(mergedTmp, destination, trimStartUs, totalDurMs * 1000L)
                     if (trimmed) {
                         mergedTmp.delete()
+                        logNoVerifiedFrameTelemetry()
+                        if (BuildConfig.INTERNAL_TESTING) onPreservedSources(toMerge)
                         return@withContext destination
                     }
-                    mergedTmp.renameTo(destination)
+                    val renamed = mergedTmp.renameTo(destination)
+                    if (BuildConfig.INTERNAL_TESTING) {
+                        check(renamed) { "Could not finalize merged event recording." }
+                        TelemetrySidecarStore.sidecarFileFor(destination).delete()
+                        onPreservedSources(toMerge)
+                    }
+                    logNoVerifiedFrameTelemetry()
                     return@withContext destination
                 }
                 if (mergedTmp.exists()) mergedTmp.delete()
             }
 
-            latest.copyTo(destination, overwrite = true)
+            copyIncidentWithSidecar(latest, destination)
+            if (BuildConfig.INTERNAL_TESTING) onPreservedSources(listOf(latest))
             destination
         }
+
+    private fun copyIncidentWithSidecar(source: File, destination: File) {
+        source.copyTo(destination, overwrite = true)
+        if (!BuildConfig.INTERNAL_TESTING) return
+        val sourceSidecar = TelemetrySidecarStore.sidecarFileFor(source)
+        val destinationSidecar = TelemetrySidecarStore.sidecarFileFor(destination)
+        if (sourceSidecar.isFile) {
+            sourceSidecar.copyTo(destinationSidecar, overwrite = true)
+        } else {
+            destinationSidecar.delete()
+        }
+    }
+
+    private fun logNoVerifiedFrameTelemetry() {
+        if (BuildConfig.INTERNAL_TESTING) {
+            Log.i(TAG, "Merged incident clip has no verified frame telemetry; sidecar omitted.")
+        }
+    }
 
     suspend fun importExternalVideo(sourceUri: Uri): File = withContext(Dispatchers.IO) {
         val destination = File(incidentsDir, "imported_${System.currentTimeMillis()}.mp4")
@@ -443,9 +517,17 @@ class RollingBufferManager(private val context: Context) {
     }
 
     private fun deleteChunkAndSidecars(mp4: File) {
+        if (BuildConfig.INTERNAL_TESTING) {
+            val hold = InternalEventRetention.markerFor(mp4)
+            if (hold.exists() && !hold.delete()) Log.w(TAG, "Could not delete event-retention marker.")
+        }
         runCatching { mp4.delete() }
         runCatching { TelemetrySidecarStore.sidecarFileFor(mp4).delete() }
         runCatching { TelemetrySidecarStore.scannedMarkerFor(mp4).delete() }
+        if (BuildConfig.INTERNAL_TESTING) {
+            val marker = InternalScanFailureStore.markerFor(mp4)
+            if (marker.exists() && !marker.delete()) Log.w(TAG, "Could not delete scan-failure marker.")
+        }
     }
 
     private fun readDurationMs(file: File): Long {
@@ -496,7 +578,10 @@ class RollingBufferManager(private val context: Context) {
                         val r = if (fmt.containsKey(MediaFormat.KEY_ROTATION)) fmt.getInteger(MediaFormat.KEY_ROTATION) else 0
                         w == expectedWidth && h == expectedHeight && r == rotation
                     }
-                } catch (_: Throwable) {
+                } catch (error: Throwable) {
+                    if (BuildConfig.INTERNAL_TESTING &&
+                        (error is CancellationException || error is Error)
+                    ) throw error
                     false
                 } finally {
                     runCatching { checkEx.release() }
@@ -567,4 +652,5 @@ class RollingBufferManager(private val context: Context) {
         }
         return -1
     }
+
 }

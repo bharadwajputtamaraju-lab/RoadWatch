@@ -4,25 +4,27 @@ import com.roadwatch.app.domain.model.SensitivityLevel
 import kotlin.math.abs
 
 /**
- * Tier 1 — Road-tuned Ego-Motion-Compensated Visual Cut-In & Looming Detector.
+ * Tier 1 — Road-tuned localized visual motion detector.
  *
  * Key real-world improvements over whole-zone averaging:
- * 1. Subtracts the frame's global median pixel difference (ego-motion compensation) so normal
- *    forward driving flow, tree shadows, and mount vibration are cancelled out.
- * 2. Computes the Top-15% localized peak patch energy inside the road corridor (rows 5..15) so
- *    a motorcycle or car cutting in at 0.6x wide-angle (occupying 8–15% of the frame) is detected
- *    reliably instead of getting diluted across the entire frame.
+ * 1. Subtracts the frame's global median pixel difference to reduce the effect of broad image
+ *    changes. This is not geometric ego-motion compensation.
+ * 2. Computes the Top-15% localized peak patch energy inside the road corridor (rows 5..15), so
+ *    localized changes are less diluted than with whole-zone averaging.
  * 3. Rejects uniform global exposure flashes (e.g., exiting a tunnel or phone camera auto-exposure).
  */
 class VisualMotionDetector(
     private var sensitivity: SensitivityLevel = SensitivityLevel.MEDIUM,
-    private val cooldownMs: Long = DEFAULT_COOLDOWN_MS
+    private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
+    private val candidateOnlyMode: Boolean = false
 ) {
     companion object {
         const val GRID_W = 32
         const val GRID_H = 18
         const val DEFAULT_COOLDOWN_MS = 20_000L
         private const val WARMUP_FRAMES = 3
+        private const val CANDIDATE_MIN_SAMPLE_INTERVAL_MS = 400L
+        private const val CANDIDATE_MAX_SAMPLE_INTERVAL_MS = 750L
     }
 
     data class MotionAlert(
@@ -37,6 +39,7 @@ class VisualMotionDetector(
     private var framesProcessed: Int = 0
     private var consecutiveSpikes: Int = 0
     private var lastAlertTimeMs: Long = Long.MIN_VALUE
+    private var lastSampleTimestampMs: Long? = null
 
     fun setSensitivity(level: SensitivityLevel) {
         sensitivity = level
@@ -48,10 +51,23 @@ class VisualMotionDetector(
         framesProcessed = 0
         consecutiveSpikes = 0
         lastAlertTimeMs = Long.MIN_VALUE
+        lastSampleTimestampMs = null
     }
 
     fun onLumaGrid(grid: ByteArray, timestampMillis: Long): MotionAlert? {
         if (grid.size != GRID_W * GRID_H) return null
+
+        if (candidateOnlyMode) {
+            val previousTimestamp = lastSampleTimestampMs
+            if (previousTimestamp != null) {
+                val sampleInterval = timestampMillis - previousTimestamp
+                if (sampleInterval !in CANDIDATE_MIN_SAMPLE_INTERVAL_MS..CANDIDATE_MAX_SAMPLE_INTERVAL_MS) {
+                    // A discontinuous sample cadence cannot be treated as scene motion.
+                    reset()
+                }
+            }
+            lastSampleTimestampMs = timestampMillis
+        }
 
         val previous = prevGrid
         prevGrid = grid.copyOf()
@@ -117,10 +133,14 @@ class VisualMotionDetector(
         // Reject global exposure / tunnel flash where median jumps uniformly across the entire frame
         val isUniformExposureFlash = globalMedian > 35f && localizedPeakDelta < 18f
 
-        val (minLocalizedThreshold, spikeRatio, requiredConsecutive) = when (sensitivity) {
-            SensitivityLevel.LOW -> Triple(38f, 2.2f, 2)
-            SensitivityLevel.MEDIUM -> Triple(26f, 1.8f, 2)
-            SensitivityLevel.HIGH -> Triple(18f, 1.5f, 1)
+        val (minLocalizedThreshold, spikeRatio, requiredConsecutive) = if (candidateOnlyMode) {
+            Triple(38f, 2.2f, 2)
+        } else {
+            when (sensitivity) {
+                SensitivityLevel.LOW -> Triple(38f, 2.2f, 2)
+                SensitivityLevel.MEDIUM -> Triple(26f, 1.8f, 2)
+                SensitivityLevel.HIGH -> Triple(18f, 1.5f, 1)
+            }
         }
 
         val dynamicThreshold = maxOf(minLocalizedThreshold, baselineLocalizedPeak * spikeRatio)
@@ -132,8 +152,9 @@ class VisualMotionDetector(
             if (consecutiveSpikes >= requiredConsecutive) {
                 lastAlertTimeMs = timestampMillis
                 consecutiveSpikes = 0
-                val sideBias = abs(leftAvg - rightAvg) > 10f
-                val reason = if (sideBias) {
+                val reason = if (candidateOnlyMode) {
+                    "Scene change - review video"
+                } else if (abs(leftAvg - rightAvg) > 10f) {
                     "Localized lateral lane cut-in detected"
                 } else {
                     "Rapid oncoming/looming vehicle detected"

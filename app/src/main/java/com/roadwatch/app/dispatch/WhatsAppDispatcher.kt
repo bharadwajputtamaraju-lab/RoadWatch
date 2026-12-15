@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.domain.model.ViolationType
 import com.roadwatch.app.domain.report.ReportFormatter
 import java.io.File
@@ -51,6 +52,7 @@ object WhatsAppDispatcher {
         targetPhoneNumber: String,
         roadSideReference: String = ""
     ): DispatchOutcome {
+        if (BuildConfig.INTERNAL_TESTING) return internalDispatchBlocked()
         val existingFiles = files.filter { it.exists() && it.length() > 0L }.distinctBy { it.absolutePath }
         if (existingFiles.isEmpty()) {
             return DispatchOutcome(
@@ -137,6 +139,7 @@ object WhatsAppDispatcher {
         targetPhoneNumber: String,
         roadSideReference: String = ""
     ): DispatchOutcome {
+        if (BuildConfig.INTERNAL_TESTING) return internalDispatchBlocked()
         if (!compositeImageFile.exists()) {
             return DispatchOutcome(
                 launched = false,
@@ -177,6 +180,7 @@ object WhatsAppDispatcher {
         targetPhoneNumber: String,
         roadSideReference: String = ""
     ): DispatchOutcome {
+        if (BuildConfig.INTERNAL_TESTING) return internalDispatchBlocked()
         if (!videoClipFile.exists()) {
             return DispatchOutcome(
                 launched = false,
@@ -204,6 +208,12 @@ object WhatsAppDispatcher {
             chooserTitle = "Share Dashcam Video Evidence"
         )
     }
+
+    private fun internalDispatchBlocked() = DispatchOutcome(
+        launched = false,
+        target = DispatchTarget.SYSTEM_CHOOSER,
+        errorMessage = "Reporting and external sharing are disabled in RoadWatch Internal."
+    )
 
     private fun dispatchSingleMedia(
         context: Context,

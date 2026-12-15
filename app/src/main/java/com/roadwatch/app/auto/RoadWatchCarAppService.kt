@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
+import com.roadwatch.app.BuildConfig
 import androidx.car.app.CarAppService
 import androidx.car.app.CarContext
 import androidx.car.app.CarToast
@@ -110,11 +111,11 @@ internal data class CarDashboardUiModel(
     val rawSegmentCount: Int = 0,
     val isThermalPaused: Boolean = false,
     val thermalBanner: String? = null,
-    val batteryTempBucketC: Int = 30,
+    val batteryTempBucketC: Int? = 30,
     val activeFps: Int = 20,
     val qualityShort: String = "720p",
     val ringLimitGb: Int = AppSettings.DEFAULT_RING_BUFFER_GB,
-    val speedBucketKmh: Int = 0,
+    val speedBucketKmh: Int? = 0,
     val isSafeZone: Boolean = false,
     val safeZoneReason: String = "",
     val locationLine: String = "Left Side (India LHT)",
@@ -168,11 +169,14 @@ internal data class CarDashboardUiModel(
                 rawSegmentCount = serviceState.rawSegmentCount,
                 isThermalPaused = serviceState.isThermalCameraPaused,
                 thermalBanner = serviceState.thermalWarningBanner,
-                batteryTempBucketC = (serviceState.batteryTempC.roundToInt() / 2) * 2,
+                batteryTempBucketC = serviceState.batteryTempC.takeIf { it.isFinite() }
+                    ?.let { (it.roundToInt() / 2) * 2 },
                 activeFps = serviceState.activeTargetFps,
                 qualityShort = settings.videoQuality.shortLabel,
                 ringLimitGb = settings.ringBufferSizeGb,
-                speedBucketKmh = ((telemetry.speedKmh / 5f).roundToInt() * 5).coerceAtLeast(0),
+                speedBucketKmh = telemetry.speedKmh.takeIf {
+                    it.isFinite() && (!BuildConfig.INTERNAL_TESTING || telemetry.hasSpeed)
+                }?.let { ((it / 5f).roundToInt() * 5).coerceAtLeast(0) },
                 isSafeZone = serviceState.isInSafeZone,
                 safeZoneReason = serviceState.activeSafeZoneReason,
                 locationLine = cleanAddr ?: telemetry.roadSideReference,
@@ -585,10 +589,10 @@ class RoadWatchCarDashboardScreen(carContext: CarContext) : Screen(carContext) {
             val statusTitle = when {
                 isReturningToMaps -> "✓ Clip Flagged — Returning to Maps..."
                 model.isCameraBlockedByOs -> "⚠️ Camera Locked — Tap Phone Notification"
-                model.isThermalPaused -> "Thermal Shield (${model.batteryTempBucketC}°C) • SOS Active"
+                model.isThermalPaused -> "Thermal Shield (${model.batteryTempBucketC ?: "--"}°C) • SOS Active"
                 model.isRecording -> {
                     val mbTag = if (model.activeChunkMbBucket > 0) " • ${model.activeChunkMbBucket}MB+" else ""
-                    "● REC ${model.qualityShort}$mbTag • ${model.speedBucketKmh} km/h"
+                    "● REC ${model.qualityShort}$mbTag • ${model.speedBucketKmh ?: "--"} km/h"
                 }
                 model.isSafeZone -> "Safe Zone Paused • Tap Capture Anyway"
                 else -> "Standby • Tap Capture Now"

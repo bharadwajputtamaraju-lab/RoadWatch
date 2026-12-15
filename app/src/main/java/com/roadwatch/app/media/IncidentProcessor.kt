@@ -6,12 +6,15 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
 import android.media.MediaMetadataRetriever
+import android.os.Build
+import android.util.Log
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.data.repository.IncidentRepository
 import com.roadwatch.app.domain.anpr.IndianPlateRegexParser
 import com.roadwatch.app.domain.model.Incident
@@ -24,12 +27,22 @@ import com.roadwatch.app.domain.model.TelemetrySnapshot
 import com.roadwatch.app.domain.model.TriggerSource
 import com.roadwatch.app.domain.model.ViolationType
 import com.roadwatch.app.domain.telemetry.TelemetrySidecarStore
+import com.roadwatch.app.domain.sensor.ResourceProtection
+import com.roadwatch.app.domain.vision.EvidenceMotionAnalyzer
 import com.roadwatch.app.domain.vision.TrafficVisionRulesEngine
 import com.roadwatch.app.domain.vision.ViolationHeuristicAnalyzer
 import com.roadwatch.app.location.TelemetryTracker
+import com.roadwatch.app.service.DashcamController
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
@@ -55,6 +68,7 @@ class IncidentProcessor(
         private const val FRAME_INTERVAL_US = 500_000L // 2 FPS
         private const val MAX_FRAMES_TO_SCAN = 120 // Up to 60s at 2 FPS
         const val UNREADABLE_PLATE = "UNREADABLE"
+        private val internalAnalysisMutex = Mutex()
     }
 
     suspend fun saveDeferredIncident(
@@ -74,23 +88,25 @@ class IncidentProcessor(
 
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(videoFile.absolutePath)
-            val durationMs = retriever
-                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()
-                ?.coerceAtLeast(1000L)
-                ?: 1000L
-            val frame = retriever.getFrameAtTime(
-                (durationMs * 500L),
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-            )
-            if (frame != null) {
-                val thumbFile = File(incidentsDir, "thumb_$stamp.jpg")
-                FileOutputStream(thumbFile).use { out ->
-                    frame.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            if (!BuildConfig.INTERNAL_TESTING) {
+                retriever.setDataSource(videoFile.absolutePath)
+                val durationMs = retriever
+                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()
+                    ?.coerceAtLeast(1000L)
+                    ?: 1000L
+                val frame = retriever.getFrameAtTime(
+                    (durationMs * 500L),
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                )
+                if (frame != null) {
+                    val thumbFile = File(incidentsDir, "thumb_$stamp.jpg")
+                    FileOutputStream(thumbFile).use { out ->
+                        frame.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                    }
+                    frame.recycle()
+                    thumbnailPath = thumbFile.absolutePath
                 }
-                frame.recycle()
-                thumbnailPath = thumbFile.absolutePath
             }
         } catch (_: Throwable) {
             // Thumbnail is optional
@@ -100,7 +116,7 @@ class IncidentProcessor(
 
         val incident = Incident(
             plateNumber = "",
-            violationType = ViolationType.LANE_CUTTING,
+            violationType = if (BuildConfig.INTERNAL_TESTING) ViolationType.UNREVIEWED else ViolationType.LANE_CUTTING,
             status = IncidentStatus.PENDING_ANALYSIS,
             triggerSource = triggerSource,
             timestampMillis = resolvedTelemetry.timestampMillis,
@@ -183,6 +199,25 @@ class IncidentProcessor(
         isProtected: Boolean = isPriorityAccident,
         onProgress: (ProcessingProgress) -> Unit = {}
     ): ProcessingResult = withContext(Dispatchers.Default) {
+        if (BuildConfig.INTERNAL_TESTING) {
+            val savedId = saveDeferredIncident(videoFile, telemetry, triggerSource, isPriorityAccident, isProtected)
+            var failureLabel = "Analysis time budget reached."
+            try {
+                return@withContext analyzePendingIncident(savedId, onProgress)
+            } catch (cancelled: CancellationException) {
+                if (cancelled !is TimeoutCancellationException) throw cancelled
+            } catch (failure: Exception) {
+                Log.w("IncidentProcessor", "Raw incident saved; analysis pending: ${failure.javaClass.simpleName}")
+                failureLabel = if (failure is ResourceProtection.AnalysisDeferredException) {
+                    "Analysis deferred: ${failure.reason.name}."
+                } else "Analysis failed: ${failure.javaClass.simpleName}."
+            }
+            val saved = checkNotNull(incidentRepository.getIncident(savedId)) { "Saved incident record unavailable." }
+            val reason = "Raw clip saved. $failureLabel Review the pending clip; retry analysis when parked and cool."
+            incidentRepository.updateIncident(saved.copy(aiViolationReason = reason))
+            onProgress(ProcessingProgress(1, 1, reason))
+            return@withContext ProcessingResult(savedId, "", false, saved.compositeImagePath, saved.videoClipPath)
+        }
         val mediaStoreVideoUri = photosVaultExporter.exportVideoToPhotos(videoFile)
         val resolvedTelemetry = resolveTelemetrySafely(telemetry)
         val analysis = runGroupedEvidencePipeline(
@@ -274,7 +309,14 @@ class IncidentProcessor(
         }
 
         val samples = TelemetrySidecarStore.readSamples(TelemetrySidecarStore.sidecarFileFor(chunkFile))
-        val syncedTelemetry = TelemetrySidecarStore.lookupAtOffset(samples, clampedOffset)
+        val syncedTelemetry = if (BuildConfig.INTERNAL_TESTING) {
+            TelemetrySidecarStore.lookupAtOffset(samples, clampedOffset, strict = true)
+                ?.takeIf { it.hasLocationFix } ?: TelemetrySnapshot(
+                    timestampMillis = chunkFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    address = "Historical location unavailable; incident time is approximate",
+                    roadSideReference = "Unverified"
+                )
+        } else TelemetrySidecarStore.lookupAtOffset(samples, clampedOffset)
             ?: telemetryTracker.currentSnapshot().copy(
                 timestampMillis = chunkFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
             )
@@ -311,7 +353,10 @@ class IncidentProcessor(
      *    stamps EXIF GPS + Composite Evidence + Plate/Face crops, and promotes to Google Photos (7d).
      * Returns the number of violation clips promoted from this chunk.
      */
-    suspend fun scanRingChunkForViolations(chunkFile: File): Int = withContext(Dispatchers.Default) {
+    suspend fun scanRingChunkForViolations(chunkFile: File, allowBackground: Boolean = false): Int = withContext(Dispatchers.Default) {
+        if (BuildConfig.INTERNAL_TESTING) {
+            return@withContext saveInternalSensorCandidate(chunkFile, allowBackground)
+        }
         if (!chunkFile.exists() || chunkFile.length() < 8 * 1024L) return@withContext 0
 
         val sidecarSamples = TelemetrySidecarStore.readSamples(
@@ -470,6 +515,9 @@ class IncidentProcessor(
         triggerSource: TriggerSource,
         onProgress: (ProcessingProgress) -> Unit
     ): GroupedEvidenceOutput = withContext(Dispatchers.Default) {
+        if (BuildConfig.INTERNAL_TESTING) {
+            return@withContext runInternalEvidencePipeline(videoFile, telemetry, onProgress)
+        }
         val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         val faceDetector = FaceDetection.getClient(
             FaceDetectorOptions.Builder()
@@ -822,14 +870,27 @@ class IncidentProcessor(
         val actualScaleX = targetW.toFloat() / roiW.toFloat()
         val actualScaleY = targetH.toFloat() / roiH.toFloat()
 
-        val cropped = runCatching { Bitmap.createBitmap(frame, roiLeft, roiTop, roiW, roiH) }.getOrNull()
+        val cropped = if (BuildConfig.INTERNAL_TESTING) {
+            Bitmap.createBitmap(frame, roiLeft, roiTop, roiW, roiH)
+        } else runCatching { Bitmap.createBitmap(frame, roiLeft, roiTop, roiW, roiH) }.getOrNull()
             ?: return null
-        val upscaled = runCatching { Bitmap.createScaledBitmap(cropped, targetW, targetH, true) }.getOrNull()
+        val upscaled = if (BuildConfig.INTERNAL_TESTING) {
+            try {
+                Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
+            } catch (error: Throwable) {
+                cropped.recycle()
+                throw error
+            }
+        } else runCatching { Bitmap.createScaledBitmap(cropped, targetW, targetH, true) }.getOrNull()
         if (upscaled !== cropped) cropped.recycle()
         if (upscaled == null) return null
 
         return try {
-            val zoomedVisionText = runCatching {
+            val zoomedVisionText = if (BuildConfig.INTERNAL_TESTING) {
+                withContext(NonCancellable) {
+                    textRecognizer.process(InputImage.fromBitmap(upscaled, 0)).await()
+                }.also { currentCoroutineContext().ensureActive() }
+            } else runCatching {
                 textRecognizer.process(InputImage.fromBitmap(upscaled, 0)).await()
             }.getOrNull() ?: return null
             val det = findBestPlateInFrame(zoomedVisionText, upscaled, frameTimestampUs) ?: return null
@@ -894,13 +955,14 @@ class IncidentProcessor(
             val plateRect = parseRect(incident.plateBoundsNormalized)
             val faceRect = parseRect(incident.faceBoundsNormalized)
             val telemetry = TelemetrySnapshot(
-                latitude = incident.latitude,
-                longitude = incident.longitude,
-                speedKmh = incident.speedKmh,
+                latitude = if (BuildConfig.INTERNAL_TESTING) 0.0 else incident.latitude,
+                longitude = if (BuildConfig.INTERNAL_TESTING) 0.0 else incident.longitude,
+                speedKmh = if (BuildConfig.INTERNAL_TESTING) 0f else incident.speedKmh,
                 roadSideReference = incident.roadSideReference,
                 address = updatedAddress,
                 timestampMillis = incident.timestampMillis,
-                hasLocationFix = incident.latitude != 0.0 || incident.longitude != 0.0
+                hasLocationFix = !BuildConfig.INTERNAL_TESTING &&
+                    (incident.latitude != 0.0 || incident.longitude != 0.0)
             )
             val composite = compositor.createCompositeBitmap(
                 sourceFrame = sourceBitmap,
@@ -934,6 +996,187 @@ class IncidentProcessor(
         } finally {
             sourceBitmap.recycle()
             faceBitmap?.recycle()
+        }
+    }
+
+    private fun requireInternalAnalysisResources(allowBackground: Boolean = false) {
+        val state = DashcamController.state.value
+        val snapshot = ResourceProtection.read(context)
+        val driveActive = state.isServiceRunning || state.isRecordingBuffer ||
+            DashcamController.isAndroidAutoConnected
+        val reason = if (allowBackground) ResourceProtection.backgroundBlockReason(snapshot, driveActive)
+            else ResourceProtection.analysisBlockReason(snapshot)
+                ?: if (driveActive) ResourceProtection.BlockReason.DRIVE_ACTIVE else null
+        if (reason != null) throw ResourceProtection.AnalysisDeferredException(reason)
+    }
+
+    private suspend fun saveInternalSensorCandidate(chunkFile: File, allowBackground: Boolean): Int {
+        currentCoroutineContext().ensureActive()
+        requireInternalAnalysisResources(allowBackground)
+        check(chunkFile.exists() && chunkFile.length() >= 8 * 1024L) { "Recorded chunk is unavailable or incomplete." }
+        val samples = TelemetrySidecarStore.readSamples(TelemetrySidecarStore.sidecarFileFor(chunkFile))
+        val peak = samples.filter { it.gForce.isFinite() }.maxByOrNull { it.gForce } ?: return 0
+        if (peak.gForce < 0.55f) return 0
+        val destination = File(File(context.filesDir, "incidents").apply { mkdirs() },
+            "sensor_candidate_${chunkFile.name}")
+        if (incidentRepository.hasIncidentVideoPath(destination.absolutePath)) return 0
+        val startUs = (peak.offsetMs - 15_000L).coerceAtLeast(0L) * 1000L
+        val temporary = File(destination.parentFile, "${destination.nameWithoutExtension}.part")
+        try {
+            check(VideoClipTrimmer.trimSubClip(chunkFile, temporary, startUs, (peak.offsetMs + 10_000L) * 1000L)) {
+                "Could not preserve sensor candidate clip."
+            }
+            currentCoroutineContext().ensureActive()
+            requireInternalAnalysisResources(allowBackground)
+            check(temporary.renameTo(destination)) { "Could not finalize preserved sensor candidate." }
+        } finally {
+            if (temporary.exists() && !temporary.delete()) {
+                Log.w("IncidentProcessor", "Could not remove incomplete sensor-candidate temporary file.")
+            }
+            if (!destination.exists()) {
+                val sidecar = TelemetrySidecarStore.sidecarFileFor(temporary)
+                if (sidecar.exists() && !sidecar.delete()) {
+                    Log.w("IncidentProcessor", "Could not remove incomplete sensor-candidate metadata.")
+                }
+            }
+        }
+        saveDeferredIncident(
+            destination,
+            TelemetrySidecarStore.lookupAtOffset(samples, peak.offsetMs, strict = true)
+                ?: TelemetrySnapshot(timestampMillis = peak.epochMs),
+            TriggerSource.INTERNAL_SENSOR_CANDIDATE
+        )
+        return 1
+    }
+
+    private suspend fun runInternalEvidencePipeline(
+        videoFile: File,
+        telemetry: TelemetrySnapshot,
+        onProgress: (ProcessingProgress) -> Unit
+    ): GroupedEvidenceOutput {
+        check(internalAnalysisMutex.tryLock()) { "Another evidence analysis is active. Retry after it completes." }
+        try {
+            return withTimeout(60_000L) {
+                requireInternalAnalysisResources()
+                val retriever = MediaMetadataRetriever()
+                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                var detector: OnDeviceTrafficObjectDetector? = null
+                var chosen: Bitmap? = null
+                var bestPlate: PlateDetection? = null
+                var chosenTimeUs = 0L
+                var zoomPasses = 0
+                val motion = EvidenceMotionAnalyzer()
+                try {
+                    detector = OnDeviceTrafficObjectDetector(context)
+                    check(detector.isReady) { "Object model unavailable. Raw clip is saved; repair the model installation before retrying." }
+                    retriever.setDataSource(videoFile.absolutePath)
+                    val durationUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: error("Video duration unavailable.")) * 1000L
+                    val timestamps = com.roadwatch.app.domain.vision.EvidenceFrameSampler.timestamps(durationUs)
+                    for ((index, timeUs) in timestamps.withIndex()) {
+                        currentCoroutineContext().ensureActive()
+                        requireInternalAnalysisResources()
+                        onProgress(ProcessingProgress(index, timestamps.size, "Reviewing sampled plates; no violation verdict..."))
+                        val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                            retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, 1280, 720)
+                        } else {
+                            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)?.let { original ->
+                                val scale = minOf(1f, 1280f / original.width, 720f / original.height)
+                                if (scale < 1f) {
+                                    Bitmap.createScaledBitmap(original,
+                                        (original.width * scale).toInt().coerceAtLeast(1),
+                                        (original.height * scale).toInt().coerceAtLeast(1), true
+                                    ).also { if (it !== original) original.recycle() }
+                                } else original
+                            }
+                        } ?: continue
+                        try {
+                            // ML Kit Tasks do not cancel with the coroutine; retain input and mutex until completion.
+                            val text = withContext(NonCancellable) {
+                                recognizer.process(InputImage.fromBitmap(frame, 0)).await()
+                            }
+                            currentCoroutineContext().ensureActive()
+                            requireInternalAnalysisResources()
+                            var plate = findBestPlateInFrame(text, frame, timeUs)
+                            if (plate == null && index % 4 == 0 && zoomPasses < 4) {
+                                zoomPasses++
+                                val vehicle = detector.detect(frame).filter {
+                                    it.label in setOf("car", "motorcycle", "bus", "truck") &&
+                                        it.score >= 0.38f && it.box.width in 0.07f..0.52f
+                                }.maxByOrNull { it.box.area }
+                                if (vehicle != null) {
+                                    plate = runZoomedVehiclePlatePass(frame, vehicle.box, recognizer, timeUs)
+                                    currentCoroutineContext().ensureActive()
+                                    requireInternalAnalysisResources()
+                                }
+                            }
+                            plate?.let {
+                                motion.observe(EvidenceMotionAnalyzer.Observation(
+                                    it.parsedPlate.compactPlate, timeUs,
+                                    it.boundingBox.exactCenterX() / frame.width,
+                                    it.boundingBox.width().toFloat() / frame.width
+                                ))
+                            }
+                            val previousBest = bestPlate
+                            val candidatePlate = plate
+                            if (chosen == null || (candidatePlate != null &&
+                                (previousBest == null || candidatePlate.compositeScore > previousBest.compositeScore))
+                            ) {
+                                chosen?.recycle()
+                                chosen = frame.copy(Bitmap.Config.ARGB_8888, false)
+                                bestPlate = candidatePlate
+                                chosenTimeUs = timeUs
+                            }
+                        } finally {
+                            frame.recycle()
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    requireInternalAnalysisResources()
+                    val source = chosen ?: error("No video frames could be decoded. Raw clip remains saved.")
+                    val sidecar = TelemetrySidecarStore.readSamples(TelemetrySidecarStore.sidecarFileFor(videoFile))
+                    val frameTelemetry = TelemetrySidecarStore.lookupAtOffset(sidecar, chosenTimeUs / 1000L, strict = true)
+                        ?.takeIf { it.hasLocationFix } ?: TelemetrySnapshot(
+                            timestampMillis = telemetry.timestampMillis,
+                            address = "Frame location unavailable; incident time is approximate",
+                            roadSideReference = "Unverified"
+                        )
+                    val directory = File(context.filesDir, "incidents").apply { mkdirs() }
+                    val stamp = System.currentTimeMillis()
+                    val sourceFile = File(directory, "src_frame_$stamp.jpg")
+                    FileOutputStream(sourceFile).use { check(source.compress(Bitmap.CompressFormat.JPEG, 90, it)) }
+                    val plateFile = File(directory, "plate_crop_$stamp.jpg")
+                    val plateBox = bestPlate?.boundingBox
+                    val plateCrop = plateBox?.let { compositor.extractAndSaveCrop(source, it, plateFile) }
+                    val cropPath = if (plateCrop != null) plateFile.absolutePath else ""
+                    plateCrop?.recycle()
+                    val plateText = bestPlate?.parsedPlate?.formattedPlate ?: UNREADABLE_PLATE
+                    val composite = compositor.createCompositeBitmap(
+                        sourceFrame = source, plateNumber = plateText, plateBox = plateBox, telemetry = frameTelemetry
+                    )
+                    val saved = try {
+                        compositor.saveCompositeToFile(
+                            composite, File(directory, "evidence_$stamp.jpg"),
+                            alsoExportToGallery = false, telemetry = frameTelemetry, plateNumber = plateText
+                        )
+                    } finally {
+                        composite.recycle()
+                    }
+                    onProgress(ProcessingProgress(timestamps.size, timestamps.size, "Evidence ready for manual review."))
+                    GroupedEvidenceOutput(
+                        plateText, bestPlate != null, saved.first, cropPath, "", saved.second,
+                        sourceFile, plateBox?.let { "${it.left},${it.top},${it.right},${it.bottom}" }.orEmpty(), "",
+                        motion.suggestion(bestPlate?.parsedPlate?.compactPlate)
+                    )
+                } finally {
+                    chosen?.recycle()
+                    retriever.release()
+                    recognizer.close()
+                    detector?.close()
+                }
+            }
+        } finally {
+            internalAnalysisMutex.unlock()
         }
     }
 

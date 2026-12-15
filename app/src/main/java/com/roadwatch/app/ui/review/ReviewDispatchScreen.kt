@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.domain.model.AppSettings
 import com.roadwatch.app.domain.model.IncidentStatus
 import com.roadwatch.app.domain.model.ViolationType
@@ -193,6 +194,30 @@ fun ReviewDispatchScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            if (BuildConfig.INTERNAL_TESTING) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = colors.errorContainer),
+                    border = BorderStroke(1.dp, colors.error)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "INTERNAL TESTING ONLY",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.onErrorContainer,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Not for speed measurement or enforcement. Review the original video; AI observations are unverified. Run analysis only while parked and the device is cool. WhatsApp and police reporting are disabled.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onErrorContainer
+                        )
+                    }
+                }
+            }
             // 0. Deferred ANPR + Face + Tier-2 Analysis Trigger Banner
             if (uiState.needsAnprAnalysis) {
                 Card(
@@ -203,13 +228,17 @@ fun ReviewDispatchScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "Saved to Photos (7-Day Auto-Delete Vault)",
+                            text = if (BuildConfig.INTERNAL_TESTING) "Saved Clip - Review Required" else "Saved to Photos (7-Day Auto-Delete Vault)",
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.secondary
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Run on-device AI to extract the vehicle plate, crop any visible driver/rider face, classify the violation, and group everything with the video clip.",
+                            text = if (BuildConfig.INTERNAL_TESTING) {
+                                "Stop recording and disconnect Android Auto before extracting sampled plates. Keep the device cool. Face analysis is disabled; observations are unverified."
+                            } else {
+                                "Run on-device AI to extract the vehicle plate, crop any visible driver/rider face, classify the violation, and group everything with the video clip."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.onSurfaceVariant
                         )
@@ -246,7 +275,7 @@ fun ReviewDispatchScreen(
                                 ) {
                                     Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Analyze Plate, Face & Violation")
+                                    Text(if (BuildConfig.INTERNAL_TESTING) "Review Sampled Plates" else "Analyze Plate, Face & Violation")
                                 }
                                 OutlinedButton(
                                     onClick = viewModel::dismissAndDeleteIncident,
@@ -504,7 +533,11 @@ fun ReviewDispatchScreen(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Suggested Violation (${incident.aiConfidencePercent}% match)",
+                                text = if (BuildConfig.INTERNAL_TESTING) {
+                                    "Unverified AI observation"
+                                } else {
+                                    "Suggested Violation (${incident.aiConfidencePercent}% match)"
+                                },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = colors.primary
                             )
@@ -625,7 +658,9 @@ fun ReviewDispatchScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        ViolationType.entries.forEach { type ->
+                        ViolationType.entries.filter {
+                            BuildConfig.INTERNAL_TESTING || it != ViolationType.UNREVIEWED
+                        }.forEach { type ->
                             val selected = uiState.selectedViolation == type
                             FilterChip(
                                 selected = selected,
@@ -658,7 +693,11 @@ fun ReviewDispatchScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Target Traffic Police WhatsApp",
+                        text = if (BuildConfig.INTERNAL_TESTING) {
+                            "Traffic Police WhatsApp (disabled in testing)"
+                        } else {
+                            "Target Traffic Police WhatsApp"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.onSurface
                     )
@@ -673,7 +712,11 @@ fun ReviewDispatchScreen(
                     )
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = "Formatted WhatsApp Report Preview",
+                        text = if (BuildConfig.INTERNAL_TESTING) {
+                            "Report preview only — sending disabled"
+                        } else {
+                            "Formatted WhatsApp Report Preview"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.onSurfaceVariant
                     )
@@ -699,7 +742,7 @@ fun ReviewDispatchScreen(
             // 7. Grouped Bundle Primary CTA + Individual Quick Sends + Delete
             Button(
                 onClick = { viewModel.dispatchGroupedBundleViaWhatsApp(context) },
-                enabled = !uiState.isUpdatingComposite && !uiState.isRunningDeferredAnpr && uiState.groupedFiles.isNotEmpty(),
+                enabled = !BuildConfig.INTERNAL_TESTING && !uiState.isUpdatingComposite && !uiState.isRunningDeferredAnpr && uiState.groupedFiles.isNotEmpty(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(58.dp),
@@ -712,7 +755,11 @@ fun ReviewDispatchScreen(
                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Send Grouped Evidence Bundle (${uiState.groupedFiles.size} items)",
+                    text = if (BuildConfig.INTERNAL_TESTING) {
+                        "Sending disabled in internal testing"
+                    } else {
+                        "Send Grouped Evidence Bundle (${uiState.groupedFiles.size} items)"
+                    },
                     style = MaterialTheme.typography.labelLarge
                 )
             }
@@ -723,7 +770,7 @@ fun ReviewDispatchScreen(
             ) {
                 OutlinedButton(
                     onClick = { viewModel.dispatchImageViaWhatsApp(context) },
-                    enabled = uiState.compositeImagePath.isNotBlank() && File(uiState.compositeImagePath).exists(),
+                    enabled = !BuildConfig.INTERNAL_TESTING && uiState.compositeImagePath.isNotBlank() && File(uiState.compositeImagePath).exists(),
                     modifier = Modifier
                         .weight(1f)
                         .height(46.dp),
@@ -731,12 +778,12 @@ fun ReviewDispatchScreen(
                 ) {
                     Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Photo Only", fontSize = 12.sp)
+                    Text(if (BuildConfig.INTERNAL_TESTING) "Photo send disabled" else "Photo Only", fontSize = 12.sp)
                 }
 
                 OutlinedButton(
                     onClick = { viewModel.dispatchVideoViaWhatsApp(context) },
-                    enabled = File(incident.videoClipPath).exists(),
+                    enabled = !BuildConfig.INTERNAL_TESTING && File(incident.videoClipPath).exists(),
                     modifier = Modifier
                         .weight(1f)
                         .height(46.dp),
@@ -744,7 +791,7 @@ fun ReviewDispatchScreen(
                 ) {
                     Icon(Icons.Default.VideoFile, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Video Only", fontSize = 12.sp)
+                    Text(if (BuildConfig.INTERNAL_TESTING) "Video send disabled" else "Video Only", fontSize = 12.sp)
                 }
             }
 

@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.domain.model.TelemetrySnapshot
 import com.roadwatch.app.domain.report.ReportFormatter
 import java.io.File
@@ -200,7 +201,7 @@ class EvidenceCompositor(private val context: Context) {
                     put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                     put(
                         MediaStore.Images.Media.RELATIVE_PATH,
-                        "${Environment.DIRECTORY_DCIM}/RoadWatch"
+                        "${Environment.DIRECTORY_DCIM}/${if (BuildConfig.INTERNAL_TESTING) "RoadWatch Internal" else "RoadWatch"}"
                     )
                     put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
                     put(MediaStore.Images.Media.DATE_ADDED, nowSec)
@@ -228,7 +229,9 @@ class EvidenceCompositor(private val context: Context) {
     private fun writeExifTelemetry(file: File, telemetry: TelemetrySnapshot, plateNumber: String) {
         runCatching {
             val exif = ExifInterface(file.absolutePath)
-            if (telemetry.hasLocationFix || telemetry.latitude != 0.0 || telemetry.longitude != 0.0) {
+            if (telemetry.hasLocationFix ||
+                (!BuildConfig.INTERNAL_TESTING && (telemetry.latitude != 0.0 || telemetry.longitude != 0.0))
+            ) {
                 exif.setLatLong(telemetry.latitude, telemetry.longitude)
             }
             if (telemetry.hasBearing) {
@@ -243,7 +246,9 @@ class EvidenceCompositor(private val context: Context) {
             exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, "+05:30")
             exif.setAttribute(
                 ExifInterface.TAG_IMAGE_DESCRIPTION,
-                "RoadWatch Evidence | Plate: ${plateNumber.ifBlank { "UNREADABLE" }} | ${telemetry.roadSideReference}"
+                if (BuildConfig.INTERNAL_TESTING) {
+                    "RoadWatch Internal | Unreviewed OCR plate: ${plateNumber.ifBlank { "UNREADABLE" }} | Time/location sampled, not enforcement evidence"
+                } else "RoadWatch Evidence | Plate: ${plateNumber.ifBlank { "UNREADABLE" }} | ${telemetry.roadSideReference}"
             )
             exif.saveAttributes()
         }
@@ -262,13 +267,16 @@ class EvidenceCompositor(private val context: Context) {
             this.textSize = textSize
         }
 
-        val speedText = if (telemetry.speedKmh > 0.5f) {
+        val speedText = if (BuildConfig.INTERNAL_TESTING) {
+            " | SPEED NOT VERIFIED"
+        } else if (telemetry.speedKmh > 0.5f) {
             " | ${telemetry.speedKmh.roundToInt()} KM/H"
         } else {
             ""
         }
-        val sideShort = telemetry.roadSideReference.takeIf { it.isNotBlank() }?.let { " | $it" }.orEmpty()
-        val label = "ROADWATCH$speedText$sideShort"
+        val sideShort = telemetry.roadSideReference.takeIf { it.isNotBlank() && !BuildConfig.INTERNAL_TESTING }
+            ?.let { " | $it" }.orEmpty()
+        val label = "${if (BuildConfig.INTERNAL_TESTING) "ROADWATCH INTERNAL - UNREVIEWED" else "ROADWATCH"}$speedText$sideShort"
         val textWidth = textPaint.measureText(label)
         val rect = RectF(
             margin,
@@ -502,8 +510,11 @@ class EvidenceCompositor(private val context: Context) {
             telemetry.latitude,
             telemetry.longitude
         )
-        val gpsLine = "GPS: $latStr, $lngStr   |   TIME: $timeIst"
-        val sideSuffix = telemetry.roadSideReference.takeIf { it.isNotBlank() }?.let { " | $it" }.orEmpty()
+        val gpsLine = if (BuildConfig.INTERNAL_TESTING && !telemetry.hasLocationFix) {
+            "GPS: UNAVAILABLE   |   INCIDENT TIME (APPROX): $timeIst"
+        } else "GPS: $latStr, $lngStr   |   TIME: $timeIst"
+        val sideSuffix = telemetry.roadSideReference.takeIf { it.isNotBlank() && !BuildConfig.INTERNAL_TESTING }
+            ?.let { " | $it" }.orEmpty()
         val locLine = "LOC: ${truncateToWidth(telemetry.address.ifBlank { "Location Unavailable" } + sideSuffix, labelPaint, width - paddingX * 2)}"
 
         val line1Y = bannerTop + bannerHeight * 0.34f

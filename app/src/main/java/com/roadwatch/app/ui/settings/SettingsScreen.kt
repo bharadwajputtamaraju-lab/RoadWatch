@@ -79,6 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.domain.model.AppSettings
 import com.roadwatch.app.domain.model.RingBufferCalculator
 import com.roadwatch.app.domain.model.SafeZonePlace
@@ -406,14 +407,18 @@ fun SettingsScreen(
 
                     SettingToggleRow(
                         title = "Indian-Summer Battery Thermal Shield",
-                        subtitle = "Automatically cools screen (39°C), drops to 480p 15 FPS (41.5°C), and pauses camera at 44°C to protect battery lifespan. Crash SOS stays active.",
-                        checked = settings.thermalShieldEnabled,
+                        subtitle = if (BuildConfig.INTERNAL_TESTING) {
+                            "Always enforced internally. Battery temperature and OS thermal pressure shed AI, reduce recording load, or pause the camera. Device tests are required."
+                        } else "Automatically cools screen (39°C), drops to 480p 15 FPS (41.5°C), and pauses camera at 44°C to protect battery lifespan. Crash SOS stays active.",
+                        checked = BuildConfig.INTERNAL_TESTING || settings.thermalShieldEnabled,
                         onCheckedChange = viewModel::toggleThermalShield
                     )
                     Spacer(modifier = Modifier.height(12.dp))
                     SettingToggleRow(
                         title = "Cool 20 FPS Dashcam Mode (Silent Video)",
-                        subtitle = "Caps camera to 20 FPS with microphone permanently off — cuts heat & battery drain by ~35%.",
+                        subtitle = if (BuildConfig.INTERNAL_TESTING) {
+                            "Requests a 20 FPS cap with no audio. Actual frame rate, heat and battery impact depend on the device."
+                        } else "Caps camera to 20 FPS with microphone permanently off — cuts heat & battery drain by ~35%.",
                         checked = settings.ecoFpsCapEnabled,
                         onCheckedChange = viewModel::toggleEcoFpsCap
                     )
@@ -627,7 +632,9 @@ fun SettingsScreen(
                             )
                             SettingToggleRow(
                                 title = "Periodic Cool Background Scanning",
-                                subtitle = "Reviews saved driving clips in small bursts every 30 minutes while phone is cool (< 38.5°C).",
+                                subtitle = if (BuildConfig.INTERNAL_TESTING) {
+                                    "One sensor-candidate chunk per eligible run, only when charging, idle, cool and dashcam stopped. No automatic vision verdicts."
+                                } else "Reviews saved driving clips in small bursts every 30 minutes while phone is cool (< 38.5°C).",
                                 checked = settings.backgroundRingAiEnabled,
                                 onCheckedChange = viewModel::toggleBackgroundRingAi
                             )
