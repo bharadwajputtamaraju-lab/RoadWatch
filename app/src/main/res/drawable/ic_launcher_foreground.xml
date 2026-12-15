@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive Day/Night Icon Foreground (strictly inside Android's 66dp inner safe zone: 26..82 on 108dp canvas) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer dashcam lens housing (r = 28 -> spans 26..82) -->
+    <path
+        android:fillColor="@color/ic_launcher_ring"
+        android:pathData="M54,26a28,28 0 1,0 0,56a28,28 0 1,0 0,-56z" />
+
+    <!-- Inner optical ring (White in Light Mode, Signal Emerald in Dark Mode) -->
+    <path
+        android:fillColor="@color/ic_launcher_accent"
+        android:pathData="M54,32a22,22 0 1,0 0,44a22,22 0 1,0 0,-44z" />
+
+    <!-- Aperture glass core (Deep Navy in Light Mode, True Pitch Black in Dark Mode) -->
+    <path
+        android:fillColor="@color/ic_launcher_lens_core"
+        android:pathData="M54,36.5a17.5,17.5 0 1,0 0,35a17.5,17.5 0 1,0 0,-35z" />
+
+    <!-- Perspective road trapezoid -->
+    <path
+        android:fillColor="@color/ic_launcher_accent"
+        android:pathData="M45.5,67.5 L51.5,48.5 L56.5,48.5 L62.5,67.5 Z" />
+
+    <!-- Dual road center dashes -->
+    <path
+        android:fillColor="@color/ic_launcher_dash"
+        android:pathData="M53.2,51 L54.8,51 L55.0,55.2 L53.0,55.2 Z" />
+    <path
+        android:fillColor="@color/ic_launcher_dash"
+        android:pathData="M52.8,58.2 L55.2,58.2 L55.6,64.2 L52.4,64.2 Z" />
+
+    <!-- Specular lens highlight -->
+    <path
+        android:fillColor="#77FFFFFF"
+        android:pathData="M45.5,44.5a3.0,3.0 0 1,0 0,6.0a3.0,3.0 0 1,0 0,-6.0z" />
+
+    <!-- Active REC indicator dot (inside safe zone at 73.5, 35.5) -->
+    <path
+        android:fillColor="#FF3B30"
+        android:pathData="M73.5,31.5a4,4 0 1,0 0,8a4,4 0 1,0 0,-8z" />
+</vector>

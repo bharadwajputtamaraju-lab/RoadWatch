@@ -1,0 +1,16 @@
+# CivicDrive Labs release signing secrets (never commit)
+keystore/
+keystore.properties
+*.jks
+*.keystore
+local.properties
+
+# Build output / caches
+.gradle/
+.kotlin/
+build/
+.idea/
+*.iml
+*.apk
+*.aab
+.DS_Store

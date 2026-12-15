@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_bg">#F4F8FF</color>
+    <color name="ic_launcher_ring">#1D63ED</color>
+    <color name="ic_launcher_accent">#FFFFFF</color>
+    <color name="ic_launcher_lens_core">#0F2D6B</color>
+    <color name="ic_launcher_dash">#1D63ED</color>
+</resources>
