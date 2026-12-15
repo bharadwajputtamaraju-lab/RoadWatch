@@ -4,12 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.data.local.IncidentDao
 import com.roadwatch.app.data.local.IncidentEntity
 import com.roadwatch.app.domain.model.Incident
 import com.roadwatch.app.domain.model.IncidentStatus
 import com.roadwatch.app.domain.model.TriggerSource
 import com.roadwatch.app.domain.model.ViolationType
+import com.roadwatch.app.domain.telemetry.TelemetrySidecarStore
 import com.roadwatch.app.media.PhotosVaultExporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -39,6 +41,8 @@ class IncidentRepository(
         dao.observeById(id).map { it?.toDomain() }
 
     suspend fun getIncident(id: Long): Incident? = dao.getById(id)?.toDomain()
+
+    suspend fun hasIncidentVideoPath(path: String): Boolean = dao.existsByVideoPath(path)
 
     suspend fun saveIncident(incident: Incident): Long =
         dao.insert(IncidentEntity.fromDomain(incident))
@@ -160,7 +164,9 @@ class IncidentRepository(
 
                     val recoveredEntity = IncidentEntity(
                         plateNumber = "",
-                        violationType = ViolationType.LANE_CUTTING.displayName,
+                        violationType = if (BuildConfig.INTERNAL_TESTING) {
+                            ViolationType.UNREVIEWED.displayName
+                        } else ViolationType.LANE_CUTTING.displayName,
                         status = IncidentStatus.PENDING_ANALYSIS.name,
                         triggerSource = meta.triggerSource.name,
                         timestampMillis = meta.timestampMillis,
@@ -232,6 +238,9 @@ class IncidentRepository(
         deleteFileSafely(entity.faceCropPath)
         deleteFileSafely(entity.videoClipPath)
         deleteFileSafely(entity.sourceFramePath)
+        if (BuildConfig.INTERNAL_TESTING && entity.videoClipPath.isNotBlank()) {
+            deleteFileSafely(TelemetrySidecarStore.sidecarFileFor(File(entity.videoClipPath)).absolutePath)
+        }
         deleteMediaStoreUriSafely(entity.mediaStoreVideoUri)
         deleteMediaStoreUriSafely(entity.mediaStoreImageUri)
     }

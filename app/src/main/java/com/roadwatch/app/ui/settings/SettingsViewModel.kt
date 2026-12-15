@@ -276,6 +276,10 @@ class SettingsViewModel(
     }
 
     fun toggleThermalShield(enabled: Boolean) {
+        if (com.roadwatch.app.BuildConfig.INTERNAL_TESTING) {
+            _uiState.update { it.copy(statusMessage = "Thermal protection cannot be disabled in internal testing.") }
+            return
+        }
         viewModelScope.launch {
             settingsRepository.updateThermalShield(enabled)
         }

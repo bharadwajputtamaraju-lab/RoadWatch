@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.roadwatch.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -30,7 +31,7 @@ class PhotosVaultExporter(private val context: Context) {
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                 put(
                     MediaStore.Video.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_DCIM}/RoadWatch"
+                    "${Environment.DIRECTORY_DCIM}/${if (BuildConfig.INTERNAL_TESTING) "RoadWatch Internal" else "RoadWatch"}"
                 )
                 put(MediaStore.Video.Media.DATE_TAKEN, nowMs)
                 put(MediaStore.Video.Media.DATE_ADDED, nowSec)

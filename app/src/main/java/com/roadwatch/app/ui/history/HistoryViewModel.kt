@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.data.preferences.SettingsRepository
 import com.roadwatch.app.data.repository.IncidentRepository
 import com.roadwatch.app.dispatch.WhatsAppDispatcher
@@ -207,7 +208,9 @@ class HistoryViewModel(
         DriveRingScannerWorker.enqueueImmediateScan(context)
         _ringState.update {
             it.copy(
-                scanMessage = "Background scan started on ${it.unscannedChunks} clip segment(s). Detected violations will appear here & in Photos."
+                scanMessage = if (BuildConfig.INTERNAL_TESTING) {
+                    "Sensor-candidate scan requested. Stop dashcam first; cool-device and battery checks apply. No violation verdicts."
+                } else "Background scan started on ${it.unscannedChunks} clip segment(s). Detected violations will appear here & in Photos."
             )
         }
     }
@@ -218,6 +221,10 @@ class HistoryViewModel(
      * then immediately opens WhatsApp pre-loaded with the grouped evidence bundle & formatted report.
      */
     fun quickReportViaWhatsApp(context: Context, incident: Incident) {
+        if (BuildConfig.INTERNAL_TESTING) {
+            _ringState.update { it.copy(scanMessage = "Reporting is disabled in RoadWatch Internal. Open the clip for manual review.") }
+            return
+        }
         if (_ringState.value.busyIncidentId != null) return
         viewModelScope.launch {
             _ringState.update { it.copy(busyIncidentId = incident.id) }

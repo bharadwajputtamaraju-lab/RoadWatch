@@ -37,6 +37,9 @@ interface IncidentDao {
     @Query("SELECT videoClipPath FROM incidents")
     suspend fun getAllVideoPaths(): List<String>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM incidents WHERE videoClipPath = :path)")
+    suspend fun existsByVideoPath(path: String): Boolean
+
     @Query("UPDATE incidents SET isProtected = :isProtected WHERE id = :id")
     suspend fun setProtected(id: Long, isProtected: Boolean)
 }

@@ -4,6 +4,10 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.util.Log
+import com.roadwatch.app.BuildConfig
+import com.roadwatch.app.domain.telemetry.TelemetrySidecarStore
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -18,6 +22,26 @@ object VideoClipTrimmer {
         destinationFile: File,
         startUs: Long,
         endUs: Long
+    ): Boolean = trimSubClip(
+        sourceFile,
+        destinationFile,
+        startUs,
+        endUs,
+        if (BuildConfig.INTERNAL_TESTING) TelemetrySidecarStore.sidecarFileFor(sourceFile) else null,
+        if (BuildConfig.INTERNAL_TESTING) TelemetrySidecarStore.sidecarFileFor(destinationFile) else null
+    )
+
+    /**
+     * The sidecar follows the actual first sample written to the output, not the requested seek
+     * time: seeking to the previous sync frame can start a clip before [startUs].
+     */
+    fun trimSubClip(
+        sourceFile: File,
+        destinationFile: File,
+        startUs: Long,
+        endUs: Long,
+        sourceSidecarFile: File?,
+        destinationSidecarFile: File?
     ): Boolean {
         if (!sourceFile.exists() || endUs <= startUs) return false
         destinationFile.parentFile?.mkdirs()
@@ -65,6 +89,7 @@ object VideoClipTrimmer {
             val buffer = ByteBuffer.allocate(1024 * 1024)
             val bufferInfo = MediaCodec.BufferInfo()
             var basePtsUs = -1L
+            var lastVideoPtsUs = -1L
             var framesWritten = 0
 
             while (true) {
@@ -93,19 +118,74 @@ object VideoClipTrimmer {
                         0
                     }
                     muxer.writeSampleData(outTrack, buffer, bufferInfo)
-                    if (trackIdx == videoTrackIndex) framesWritten++
+                    if (trackIdx == videoTrackIndex) {
+                        framesWritten++
+                        lastVideoPtsUs = sampleTime
+                    }
                 }
                 extractor.advance()
             }
 
             muxer.stop()
-            return framesWritten > 0 && destinationFile.exists() && destinationFile.length() > 1024L
-        } catch (_: Throwable) {
+            val videoWritten = framesWritten > 0 && destinationFile.exists() &&
+                destinationFile.length() > 1024L
+            if (videoWritten) {
+                writeRebasedSidecar(
+                    sourceSidecarFile = sourceSidecarFile,
+                    destinationSidecarFile = destinationSidecarFile,
+                    basePtsUs = basePtsUs,
+                    lastVideoPtsUs = lastVideoPtsUs
+                )
+            }
+            return videoWritten
+        } catch (error: Throwable) {
+            if (BuildConfig.INTERNAL_TESTING) {
+                if (error is CancellationException || error is Error) throw error
+                Log.e(TAG, "Clip trim failed.", error)
+            }
             runCatching { if (destinationFile.exists()) destinationFile.delete() }
+            if (BuildConfig.INTERNAL_TESTING) destinationSidecarFile?.let { runCatching { it.delete() } }
             return false
         } finally {
             runCatching { extractor.release() }
             runCatching { muxer?.release() }
         }
     }
+
+    private fun writeRebasedSidecar(
+        sourceSidecarFile: File?,
+        destinationSidecarFile: File?,
+        basePtsUs: Long,
+        lastVideoPtsUs: Long
+    ) {
+        if (!BuildConfig.INTERNAL_TESTING || destinationSidecarFile == null) return
+        val sourceExists = sourceSidecarFile?.isFile == true
+        if (sourceExists && basePtsUs >= 0L && lastVideoPtsUs >= basePtsUs) {
+            val rebasedSamples = TelemetrySidecarRebaser.rebase(
+                samples = TelemetrySidecarStore.readSamples(sourceSidecarFile!!),
+                actualFirstSourcePtsUs = basePtsUs,
+                actualLastVideoPtsUs = lastVideoPtsUs
+            )
+            if (rebasedSamples.isNotEmpty()) {
+                destinationSidecarFile.parentFile?.mkdirs()
+                destinationSidecarFile.writeText(
+                    rebasedSamples.joinToString(separator = "\n", postfix = "\n") {
+                        TelemetrySidecarStore.serializeLine(it)
+                    }
+                )
+                return
+            }
+        }
+
+        destinationSidecarFile.delete()
+        logNoVerifiedTelemetry()
+    }
+
+    private fun logNoVerifiedTelemetry() {
+        if (BuildConfig.INTERNAL_TESTING) {
+            Log.i(TAG, "No verified frame telemetry for trimmed clip; sidecar omitted.")
+        }
+    }
+
+    private const val TAG = "VideoClipTrimmer"
 }

@@ -12,5 +12,11 @@ data class TelemetrySnapshot(
     val timestampMillis: Long = System.currentTimeMillis(),
     val lastFixTimestampMillis: Long = 0L,
     val hasLocationFix: Boolean = false,
-    val isEstimatedOffline: Boolean = false
+    val isEstimatedOffline: Boolean = false,
+    // Speed is meaningful only when hasSpeed is true; zero can be a valid measurement.
+    val hasSpeed: Boolean = false,
+    val speedAgeMillis: Long? = null,
+    val speedAccuracyMetersPerSecond: Float? = null,
+    val locationAccuracyMeters: Float? = null,
+    val fixProvider: String? = null
 )

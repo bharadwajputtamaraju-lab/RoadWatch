@@ -80,6 +80,47 @@ class ThermalShieldPolicy {
         isAiShedActive = false
     }
 
+    /**
+     * Opt-in internal-testing decision using both battery temperature and OS thermal severity.
+     * Unknown readings shed AI and cannot release an existing camera thermal restriction.
+     * The legacy [evaluate] method retains its existing behavior.
+     */
+    fun evaluateProtected(
+        snapshot: ResourceProtection.Snapshot,
+        requestedQuality: VideoQualityOption,
+        ecoFpsCapEnabled: Boolean = true
+    ): ThermalDecision {
+        val temp = snapshot.batteryTempC?.takeIf { it.isFinite() && it >= -20f && it < 100f }
+        val osStatus = snapshot.osThermalStatus?.takeIf { it in 0..6 }
+        val unknown = temp == null ||
+            (osStatus == null && (snapshot.osThermalStatusRequired || snapshot.osThermalStatus != null))
+        val osFloor = when {
+            osStatus == null -> Float.NEGATIVE_INFINITY
+            osStatus >= 4 -> CRITICAL_ENTER_C
+            osStatus >= 3 -> HOT_ENTER_C
+            osStatus >= 2 -> WARM_ENTER_C
+            osStatus >= 1 -> AI_SHED_ENTER_C
+            else -> Float.NEGATIVE_INFINITY
+        }
+        val unknownFloor = if (unknown) {
+            when (currentStage) {
+                ThermalStage.CRITICAL_PAUSED -> CRITICAL_EXIT_C + 0.1f
+                ThermalStage.HOT -> HOT_EXIT_C + 0.1f
+                ThermalStage.WARM -> AI_SHED_ENTER_C
+                ThermalStage.COOL -> AI_SHED_ENTER_C
+            }
+        } else Float.NEGATIVE_INFINITY
+        val decision = evaluate(maxOf(temp ?: Float.NEGATIVE_INFINITY, osFloor, unknownFloor), requestedQuality, ecoFpsCapEnabled)
+        return decision.copy(
+            batteryTempC = temp ?: Float.NaN,
+            warningBanner = when {
+                unknown -> "Thermal status unavailable — AI paused"
+                osFloor > (temp ?: Float.NEGATIVE_INFINITY) -> "OS thermal protection active — ${decision.stage.label}"
+                else -> decision.warningBanner
+            }
+        )
+    }
+
     fun evaluate(
         batteryTempC: Float,
         requestedQuality: VideoQualityOption,

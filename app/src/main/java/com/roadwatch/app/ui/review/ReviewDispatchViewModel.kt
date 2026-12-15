@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.data.preferences.SettingsRepository
 import com.roadwatch.app.data.repository.IncidentRepository
 import com.roadwatch.app.dispatch.WhatsAppDispatcher
@@ -16,6 +17,8 @@ import com.roadwatch.app.domain.model.ViolationType
 import com.roadwatch.app.domain.report.ReportFormatter
 import com.roadwatch.app.location.TelemetryTracker
 import com.roadwatch.app.media.IncidentProcessor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,7 +34,11 @@ data class ReviewDispatchUiState(
     val editedPlate: String = "",
     val editedAddress: String = "",
     val isPlateFormatValid: Boolean = false,
-    val selectedViolation: ViolationType = ViolationType.LANE_CUTTING,
+    val selectedViolation: ViolationType = if (BuildConfig.INTERNAL_TESTING) {
+        ViolationType.UNREVIEWED
+    } else {
+        ViolationType.LANE_CUTTING
+    },
     val targetWhatsAppNumber: String = AppSettings.DEFAULT_POLICE_WHATSAPP,
     val compositeImagePath: String = "",
     val imageVersion: Long = 0L,
@@ -62,6 +69,12 @@ data class ReviewDispatchUiState(
     val formattedReportPreview: String
         get() {
             val inc = incident ?: return ""
+            if (BuildConfig.INTERNAL_TESTING) {
+                return "INTERNAL EVIDENCE - MANUAL REVIEW REQUIRED\n" +
+                    "Plate candidate: ${editedPlate.ifBlank { "Unreadable" }}\n" +
+                    "Incident location note (not verified frame GPS): ${editedAddress.ifBlank { "Unavailable" }}\n" +
+                    "Speed and traffic offence not established. External reporting disabled."
+            }
             return ReportFormatter.formatWhatsAppReport(
                 violationType = selectedViolation,
                 plateNumber = editedPlate,
@@ -109,10 +122,17 @@ class ReviewDispatchViewModel(
                         editedPlate = incident.plateNumber,
                         editedAddress = incident.address,
                         isPlateFormatValid = IndianPlateRegexParser.isValidPlateFormat(incident.plateNumber),
-                        selectedViolation = incident.violationType,
+                        selectedViolation = if (BuildConfig.INTERNAL_TESTING) {
+                            ViolationType.UNREVIEWED
+                        } else {
+                            incident.violationType
+                        },
                         targetWhatsAppNumber = settings.policeWhatsAppNumber,
                         compositeImagePath = incident.compositeImagePath,
-                        imageVersion = System.currentTimeMillis()
+                        imageVersion = System.currentTimeMillis(),
+                        feedbackMessage = if (BuildConfig.INTERNAL_TESTING &&
+                            incident.status == IncidentStatus.PENDING_ANALYSIS
+                        ) incident.aiViolationReason else null
                     )
                 }
             }
@@ -127,17 +147,20 @@ class ReviewDispatchViewModel(
             _uiState.update {
                 it.copy(
                     isRunningDeferredAnpr = true,
-                    anprProgress = ProcessingProgress(0, 1, "Extracting frames at 2 FPS...")
+                    anprProgress = ProcessingProgress(
+                        0, 1,
+                        if (BuildConfig.INTERNAL_TESTING) "Checking resources for bounded review..."
+                        else "Extracting frames at 2 FPS..."
+                    )
                 )
             }
-            runCatching {
-                incidentProcessor.analyzePendingIncident(
+            try {
+                val result = incidentProcessor.analyzePendingIncident(
                     incidentId = inc.id,
                     onProgress = { prog ->
                         _uiState.update { it.copy(anprProgress = prog) }
                     }
                 )
-            }.onSuccess { result ->
                 val refreshed = incidentRepository.getIncident(inc.id)
                 val plateText = refreshed?.plateNumber ?: ""
                 val resolvedAddr = refreshed?.address ?: inc.address
@@ -146,12 +169,14 @@ class ReviewDispatchViewModel(
                 val faceNote = if (!refreshed?.faceCropPath.isNullOrBlank()) " + Face detected" else ""
                 _uiState.update {
                     it.copy(
-                        isRunningDeferredAnpr = false,
-                        anprProgress = null,
                         incident = refreshed,
                         editedPlate = plateText,
                         editedAddress = resolvedAddr,
-                        selectedViolation = refreshed?.violationType ?: it.selectedViolation,
+                        selectedViolation = if (BuildConfig.INTERNAL_TESTING) {
+                            it.selectedViolation
+                        } else {
+                            refreshed?.violationType ?: it.selectedViolation
+                        },
                         isPlateFormatValid = IndianPlateRegexParser.isValidPlateFormat(plateText),
                         compositeImagePath = result.compositeImagePath,
                         imageVersion = System.currentTimeMillis(),
@@ -162,14 +187,22 @@ class ReviewDispatchViewModel(
                         }
                     )
                 }
-            }.onFailure { err ->
+            } catch (timeout: TimeoutCancellationException) {
+                if (!BuildConfig.INTERNAL_TESTING) throw timeout
+                _uiState.update {
+                    it.copy(feedbackMessage = "Analysis time budget reached. The saved raw clip remains available for retry.")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
                 _uiState.update {
                     it.copy(
-                        isRunningDeferredAnpr = false,
-                        anprProgress = null,
-                        feedbackMessage = err.localizedMessage ?: "Analysis failed."
+                        feedbackMessage = err.localizedMessage?.takeIf { message -> message.isNotBlank() }
+                            ?: "Analysis failed or was deferred. Please try again."
                     )
                 }
+            } finally {
+                _uiState.update { it.copy(isRunningDeferredAnpr = false, anprProgress = null) }
             }
         }
     }
@@ -313,6 +346,7 @@ class ReviewDispatchViewModel(
      * in one WhatsApp report.
      */
     fun dispatchGroupedBundleViaWhatsApp(context: Context) {
+        if (blockInternalDispatch()) return
         val state = _uiState.value
         val inc = state.incident ?: return
 
@@ -343,6 +377,7 @@ class ReviewDispatchViewModel(
     }
 
     fun dispatchImageViaWhatsApp(context: Context) {
+        if (blockInternalDispatch()) return
         val state = _uiState.value
         val inc = state.incident ?: return
 
@@ -365,6 +400,7 @@ class ReviewDispatchViewModel(
     }
 
     fun dispatchVideoViaWhatsApp(context: Context) {
+        if (blockInternalDispatch()) return
         val state = _uiState.value
         val inc = state.incident ?: return
 
@@ -389,6 +425,14 @@ class ReviewDispatchViewModel(
             )
             handleDispatchOutcome(inc, outcome)
         }
+    }
+
+    private fun blockInternalDispatch(): Boolean {
+        if (!BuildConfig.INTERNAL_TESTING) return false
+        _uiState.update {
+            it.copy(feedbackMessage = "WhatsApp and police reporting are disabled in internal testing.")
+        }
+        return true
     }
 
     private suspend fun ensureCompositeUpToDate(state: ReviewDispatchUiState, inc: Incident): String {

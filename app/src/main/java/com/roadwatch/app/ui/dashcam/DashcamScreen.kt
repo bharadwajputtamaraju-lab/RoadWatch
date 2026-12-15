@@ -86,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.roadwatch.app.BuildConfig
 import com.roadwatch.app.domain.model.AppSettings
 import com.roadwatch.app.domain.model.TelemetrySnapshot
 import com.roadwatch.app.domain.model.TriggerSource
@@ -562,7 +563,7 @@ private fun EcoBlackScreenOverlay(
                 fontSize = 13.sp
             )
             Text(
-                text = "${telemetry.speedKmh.roundToInt()} KM/H • ${String.format(Locale.US, "%.0f°C", serviceState.batteryTempC)} • ${serviceState.ringUsedMb} MB / ${serviceState.ringLimitGb} GB",
+                text = "${if (BuildConfig.INTERNAL_TESTING && !telemetry.hasSpeed) "--" else telemetry.speedKmh.roundToInt().toString()} KM/H • ${if (serviceState.batteryTempC.isFinite()) String.format(Locale.US, "%.0f°C", serviceState.batteryTempC) else "--°C"} • ${serviceState.ringUsedMb} MB / ${serviceState.ringLimitGb} GB",
                 color = TextSecondary.copy(alpha = 0.72f),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp
@@ -1161,7 +1162,7 @@ private fun LiquidGlassHudCard(
                         )
                         Spacer(modifier = Modifier.width(3.dp))
                         Text(
-                            text = "${telemetry.speedKmh.roundToInt()}",
+                            text = if (BuildConfig.INTERNAL_TESTING && !telemetry.hasSpeed) "--" else telemetry.speedKmh.roundToInt().toString(),
                             color = accentColor,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.ExtraBold,

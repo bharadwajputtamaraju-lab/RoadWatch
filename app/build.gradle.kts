@@ -25,6 +25,7 @@ android {
         targetSdk = 36
         versionCode = 8
         versionName = "1.0.5"
+        buildConfigField("boolean", "INTERNAL_TESTING", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -44,6 +45,14 @@ android {
     }
 
     buildTypes {
+        create("internal") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".internal"
+            versionNameSuffix = "-internal"
+            matchingFallbacks += listOf("debug")
+            buildConfigField("boolean", "INTERNAL_TESTING", "true")
+            resValue("string", "app_name", "RoadWatch Internal")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

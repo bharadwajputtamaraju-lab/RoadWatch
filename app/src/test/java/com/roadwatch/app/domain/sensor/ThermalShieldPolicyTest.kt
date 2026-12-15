@@ -10,6 +10,54 @@ import org.junit.Test
 
 class ThermalShieldPolicyTest {
 
+    private val resources = ResourceProtection.Snapshot(
+        batteryTempC = 30f, batteryPercent = 80, batteryLow = false,
+        charging = true, deviceIdle = true, osThermalStatus = 0, osThermalStatusRequired = true
+    )
+
+    @Test
+    fun protectedDecisionHonorsOsSeverityAndRetainsTemperatureHysteresis() {
+        val policy = ThermalShieldPolicy()
+        val quality = VideoQualityOption.FHD_1080P
+        assertFalse(policy.evaluateProtected(resources.copy(osThermalStatus = 1), quality).allowLiveAiAndPostOcr)
+        assertEquals(ThermalShieldPolicy.ThermalStage.WARM,
+            policy.evaluateProtected(resources.copy(osThermalStatus = 2), quality).stage)
+        assertEquals(ThermalShieldPolicy.ThermalStage.HOT,
+            policy.evaluateProtected(resources.copy(osThermalStatus = 3), quality).stage)
+        assertTrue(policy.evaluateProtected(resources.copy(osThermalStatus = 4), quality).pauseCameraHardware)
+        assertTrue(policy.evaluateProtected(resources.copy(batteryTempC = null), quality).pauseCameraHardware)
+        assertTrue(policy.evaluateProtected(resources.copy(osThermalStatus = null), quality).pauseCameraHardware)
+        assertEquals(ThermalShieldPolicy.ThermalStage.COOL, policy.evaluateProtected(resources, quality).stage)
+    }
+
+    @Test
+    fun protectedUnknownThermalReadingsDoNotEnableAi() {
+        val quality = VideoQualityOption.HD_720P
+        for (snapshot in listOf(
+            resources.copy(batteryTempC = null),
+            resources.copy(batteryTempC = Float.NaN),
+            resources.copy(osThermalStatus = null),
+            resources.copy(osThermalStatus = 99)
+        )) {
+            val decision = ThermalShieldPolicy().evaluateProtected(snapshot, quality)
+            assertFalse(decision.allowLiveAiAndPostOcr)
+            assertFalse(decision.allowBackgroundRingScan)
+        }
+        assertTrue(ThermalShieldPolicy().evaluateProtected(
+            resources.copy(osThermalStatus = null, osThermalStatusRequired = false), quality
+        ).allowLiveAiAndPostOcr)
+    }
+
+    @Test
+    fun protectedUnknownReadingsDoNotClearWarmShield() {
+        val policy = ThermalShieldPolicy()
+        val quality = VideoQualityOption.HD_720P
+        policy.evaluateProtected(resources.copy(batteryTempC = 39f), quality)
+        val unknown = policy.evaluateProtected(resources.copy(batteryTempC = null), quality)
+        assertEquals(ThermalShieldPolicy.ThermalStage.WARM, unknown.stage)
+        assertFalse(unknown.allowLiveAiAndPostOcr)
+    }
+
     @Test
     fun stepsDownProgressivelyAndPausesCameraAtCriticalTemp() {
         val policy = ThermalShieldPolicy()

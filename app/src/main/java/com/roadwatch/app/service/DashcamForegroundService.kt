@@ -18,7 +18,9 @@ import android.hardware.camera2.CaptureRequest
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Range
+import android.util.Log
 import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -46,6 +48,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
+import com.roadwatch.app.BuildConfig
+import com.roadwatch.app.media.InternalEventRetention
 import com.roadwatch.app.MainActivity
 import com.roadwatch.app.R
 import com.roadwatch.app.RoadWatchApp
@@ -59,6 +63,7 @@ import com.roadwatch.app.domain.sensor.OrientationHysteresisTracker
 import com.roadwatch.app.domain.sensor.SafeZoneEvaluator
 import com.roadwatch.app.domain.sensor.SevereCrashEvaluator
 import com.roadwatch.app.domain.sensor.ThermalShieldPolicy
+import com.roadwatch.app.domain.sensor.ResourceProtection
 import com.roadwatch.app.domain.telemetry.TelemetrySidecarStore
 import com.roadwatch.app.domain.vision.RoadSceneClassifier
 import com.roadwatch.app.location.TelemetryTracker
@@ -442,9 +447,20 @@ class DashcamForegroundService : LifecycleService() {
     private var pendingFlagTelemetry: TelemetrySnapshot? = null
     private var pendingForceImmediateAnpr: Boolean = false
     private var pendingIsPriorityAccident: Boolean = false
+    @Volatile private var pendingFlagEventId: String = ""
+    private data class InterruptedCapture(
+        val trigger: TriggerSource,
+        val telemetry: TelemetrySnapshot,
+        val forceImmediate: Boolean,
+        val priority: Boolean,
+        val eventId: String
+    )
+    private val interruptedCaptures = mutableMapOf<File, InterruptedCapture>()
     private var currentQuality: VideoQualityOption = VideoQualityOption.HD_720P
     private var currentTargetFps: Int = 20
     private var currentVisualAiBound: Boolean = false
+    private var analysisStreamUnavailable: Boolean = false
+    private var lowBatteryAiShed: Boolean = false
     private var latestSettings: AppSettings = AppSettings()
     private var isScreenOff: Boolean = false
     private var isPreviewBound: Boolean = false
@@ -541,7 +557,9 @@ class DashcamForegroundService : LifecycleService() {
             canAutoTriggerProvider = { isAutoTriggerAllowedNow() },
             onEventDetected = { detected ->
                 // Pin current chunk immediately (zero AI cost) + lock pre/post evidence
-                activeChunkFile?.let { appContainer.rollingBufferManager.pinChunk(it) }
+                if (!BuildConfig.INTERNAL_TESTING) {
+                    activeChunkFile?.let { appContainer.rollingBufferManager.pinChunk(it) }
+                }
                 val currentSpeed = appContainer.telemetryTracker.telemetry.value.speedKmh
                 val severity = SevereCrashEvaluator.classifyImpact(
                     triggerSource = detected.triggerSource,
@@ -565,7 +583,11 @@ class DashcamForegroundService : LifecycleService() {
         )
 
         motionAnalyzer = CameraMotionAnalyzer(
-            canAutoTriggerProvider = { isAutoTriggerAllowedNow() && latestSettings.visualMotionAutoCapture },
+            canAutoTriggerProvider = {
+                isAutoTriggerAllowedNow() && latestSettings.visualMotionAutoCapture &&
+                    (!BuildConfig.INTERNAL_TESTING || (!isThermalAiShedActive &&
+                        ResourceProtection.analysisBlockReason(ResourceProtection.read(this)) == null))
+            },
             headingProvider = {
                 val t = appContainer.telemetryTracker.telemetry.value
                 t.bearingDegrees to t.hasBearing
@@ -773,8 +795,14 @@ class DashcamForegroundService : LifecycleService() {
     }
 
     private fun evaluateThermalShieldNow() {
-        val tempC = DriveRingScannerWorker.readBatteryTempCelsius(this)
-        val decision = if (latestSettings.thermalShieldEnabled) {
+        val resources = if (BuildConfig.INTERNAL_TESTING) ResourceProtection.read(this) else null
+        val tempC = if (BuildConfig.INTERNAL_TESTING) resources?.batteryTempC ?: Float.NaN
+            else DriveRingScannerWorker.readBatteryTempCelsius(this)
+        val decision = if (BuildConfig.INTERNAL_TESTING) {
+            thermalShieldPolicy.evaluateProtected(
+                requireNotNull(resources), latestSettings.videoQuality, latestSettings.ecoFpsCapEnabled
+            )
+        } else if (latestSettings.thermalShieldEnabled) {
             thermalShieldPolicy.evaluate(
                 batteryTempC = tempC,
                 requestedQuality = latestSettings.videoQuality,
@@ -796,7 +824,15 @@ class DashcamForegroundService : LifecycleService() {
 
         val wasPaused = isThermalCameraPaused
         isThermalCameraPaused = decision.pauseCameraHardware
-        isThermalAiShedActive = !decision.allowLiveAiAndPostOcr
+        if (BuildConfig.INTERNAL_TESTING) {
+            val percent = resources?.batteryPercent
+            lowBatteryAiShed = when {
+                percent == null || percent < 20 || resources?.batteryLow == true -> true
+                percent >= 25 -> false
+                else -> lowBatteryAiShed
+            }
+        }
+        isThermalAiShedActive = !decision.allowLiveAiAndPostOcr || lowBatteryAiShed
         motionAnalyzer?.isEnabled = latestSettings.visualMotionAutoCapture && !isThermalAiShedActive
 
         DashcamController.updateState {
@@ -818,13 +854,30 @@ class DashcamForegroundService : LifecycleService() {
         if (decision.pauseCameraHardware) {
             if (!wasPaused) {
                 pendingThermalPipelineRebind = false
+                if (BuildConfig.INTERNAL_TESTING && pendingFlagTrigger != null && activeRecording != null) {
+                    activeChunkFile?.let { segment ->
+                        interruptedCaptures[segment] = InterruptedCapture(
+                            checkNotNull(pendingFlagTrigger),
+                            pendingFlagTelemetry ?: appContainer.telemetryTracker.currentSnapshot(),
+                            pendingForceImmediateAnpr, pendingIsPriorityAccident, pendingFlagEventId
+                        )
+                        pendingFlagTrigger = null
+                        pendingFlagTelemetry = null
+                        pendingForceImmediateAnpr = false
+                        pendingIsPriorityAccident = false
+                    }
+                    postTriggerJob?.cancel()
+                    DashcamController.updateState { it.copy(isPostTriggerCapturing = false) }
+                }
                 stopRollingRecordingGracefully(
                     unbindAfterFinalize = true,
                     triggerEndOfDriveScan = false
                 )
                 EmergencyVoiceAssistant.speak(
                     this,
-                    "Phone temperature reached ${tempC.toInt()} degrees. Dashcam paused to protect battery. Crash SOS remains active."
+                    if (tempC.isFinite()) {
+                        "Phone temperature reached ${tempC.toInt()} degrees. Dashcam paused to protect battery. Crash SOS remains active."
+                    } else "Dashcam paused by thermal protection. Temperature unavailable. Crash SOS remains active."
                 )
                 updateOngoingNotification()
             }
@@ -833,15 +886,20 @@ class DashcamForegroundService : LifecycleService() {
 
         val needsRebind = (wasPaused && !decision.pauseCameraHardware) ||
             (isCameraHardwareBound &&
-                (decision.effectiveQuality != currentQuality || decision.effectiveTargetFps != currentTargetFps))
+                (decision.effectiveQuality != currentQuality || decision.effectiveTargetFps != currentTargetFps ||
+                    (BuildConfig.INTERNAL_TESTING &&
+                        currentVisualAiBound != (latestSettings.visualMotionAutoCapture &&
+                            !isThermalAiShedActive && !analysisStreamUnavailable))))
 
         currentQuality = decision.effectiveQuality
         currentTargetFps = decision.effectiveTargetFps
 
         if (needsRebind && needsCameraHardwareNow()) {
             if (isEncoderActivelyWriting && !wasPaused) {
-                // Seamless chunk-boundary thermal step-down: never drop mid-chunk frames at 39°C/41.5°C!
                 pendingThermalPipelineRebind = true
+                if (BuildConfig.INTERNAL_TESTING && !DashcamController.state.value.isPostTriggerCapturing) {
+                    activeRecording?.stop()
+                }
             } else {
                 pendingThermalPipelineRebind = false
                 bindCameraAndConfigurePipeline(latestSettings)
@@ -1010,6 +1068,10 @@ class DashcamForegroundService : LifecycleService() {
     private fun observeSettingsAndSpeed() {
         lifecycleScope.launch {
             appContainer.settingsRepository.settingsFlow.collectLatest { settings ->
+                if (BuildConfig.INTERNAL_TESTING &&
+                    ((!latestSettings.visualMotionAutoCapture && settings.visualMotionAutoCapture) ||
+                        settings.videoQuality != latestSettings.videoQuality)
+                ) analysisStreamUnavailable = false
                 latestSettings = settings
                 DashcamController.updateState { it.copy(ringLimitGb = settings.ringBufferSizeGb) }
                 if (!DashcamController.state.value.isServiceRunning) {
@@ -1018,6 +1080,11 @@ class DashcamForegroundService : LifecycleService() {
                 }
                 applySensorAndMotionSettings(settings)
                 syncTelemetryPowerMode()
+                if (BuildConfig.INTERNAL_TESTING) {
+                    evaluateThermalShieldNow()
+                    ensureRollingLoopMatchesDrivingState()
+                    return@collectLatest
+                }
                 val desiredFps = if (settings.ecoFpsCapEnabled) 20 else 30
                 val pipelineChanged = settings.videoQuality != currentQuality ||
                     desiredFps != currentTargetFps ||
@@ -1051,7 +1118,9 @@ class DashcamForegroundService : LifecycleService() {
                 val gateState = drivingGate.onSpeedSample(
                     speedKmh = snapshot.speedKmh,
                     timestampMillis = snapshot.timestampMillis,
-                    accuracyMeters = snapshot.accuracyMeters
+                    accuracyMeters = if (BuildConfig.INTERNAL_TESTING && !snapshot.hasSpeed) {
+                        999f
+                    } else snapshot.accuracyMeters
                 )
                 syncDrivingGateState(gateState)
             }
@@ -1166,7 +1235,8 @@ class DashcamForegroundService : LifecycleService() {
 
                 // Battery Breakthrough: Only bind continuous ImageAnalysis YUV stream when the user
                 // explicitly enables optional Live Road Motion Triggers (default OFF -> 0 mW overhead!)
-                val shouldBindAnalysis = settings.visualMotionAutoCapture
+                val shouldBindAnalysis = settings.visualMotionAutoCapture &&
+                    (!BuildConfig.INTERNAL_TESTING || (!isThermalAiShedActive && !analysisStreamUnavailable))
                 currentVisualAiBound = shouldBindAnalysis
                 val imageAnalysis = if (shouldBindAnalysis) {
                     val resolutionSelector = ResolutionSelector.Builder()
@@ -1218,7 +1288,7 @@ class DashcamForegroundService : LifecycleService() {
                     isPreviewBound = bindPreviewNow
                     currentVisualAiBound = false
                     provider.unbindAll()
-                    if (bindPreviewNow) {
+                    val fallback = if (bindPreviewNow) {
                         provider.bindToLifecycle(
                             this,
                             CameraSelector.DEFAULT_BACK_CAMERA,
@@ -1232,6 +1302,14 @@ class DashcamForegroundService : LifecycleService() {
                             capture
                         )
                     }
+                    if (BuildConfig.INTERNAL_TESTING && shouldBindAnalysis) {
+                        analysisStreamUnavailable = true
+                        imageAnalysisUseCase?.clearAnalyzer()
+                        imageAnalysisUseCase = null
+                        motionAnalyzer?.isEnabled = false
+                        Log.w("RoadWatch", "Camera analysis stream unavailable; retaining video-only binding.")
+                    }
+                    fallback
                 }
                 boundCamera = camera
                 isCameraHardwareBound = true
@@ -1398,6 +1476,7 @@ class DashcamForegroundService : LifecycleService() {
                 activeChunkFile = segmentFile
                 var finalized = false
                 var finalizeError = false
+                var segmentStartedElapsedMs = SystemClock.elapsedRealtime()
 
                 // Video-only recording: cabin audio is intentionally NEVER captured (privacy + lower battery/heat)
                 val fileOptions = FileOutputOptions.Builder(segmentFile).build()
@@ -1406,42 +1485,85 @@ class DashcamForegroundService : LifecycleService() {
                 val recording = pending.start(mainExecutor) { event ->
                     when (event) {
                         is VideoRecordEvent.Start -> {
+                            if (BuildConfig.INTERNAL_TESTING && activeChunkFile != segmentFile) return@start
                             isEncoderActivelyWriting = true
                             currentChunkStartedAtMs = System.currentTimeMillis()
+                            segmentStartedElapsedMs = SystemClock.elapsedRealtime()
                             hadRecordedInThisSession = true
+                            if (BuildConfig.INTERNAL_TESTING) {
+                                appendRecordingTelemetry(sidecarFile, 0L,
+                                    appContainer.telemetryTracker.currentSnapshot(), 0f)
+                            }
                         }
                         is VideoRecordEvent.Finalize -> {
                             finalized = true
                             finalizeError = event.hasError()
-                            isEncoderActivelyWriting = false
-                            activeRecording = null
-                            val flagTrigger = pendingFlagTrigger
-                            if (flagTrigger != null && !DashcamController.state.value.isPostTriggerCapturing) {
-                                val telemetry = pendingFlagTelemetry
+                            val canPreserveOutput = !finalizeError || (BuildConfig.INTERNAL_TESTING &&
+                                event.error in setOf(
+                                    VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE,
+                                    VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED,
+                                    VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED,
+                                    VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE
+                                ))
+                            if (BuildConfig.INTERNAL_TESTING && finalizeError) {
+                                Log.w("RoadWatch", "Recording finalized with error ${event.error}; playable output requires review.")
+                            }
+                            val ownsRecording = !BuildConfig.INTERNAL_TESTING || activeChunkFile == segmentFile
+                            if (ownsRecording) {
+                                isEncoderActivelyWriting = false
+                                activeRecording = null
+                            }
+                            val interrupted = if (BuildConfig.INTERNAL_TESTING) interruptedCaptures.remove(segmentFile) else null
+                            val flagTrigger = interrupted?.trigger ?: if (ownsRecording) pendingFlagTrigger else null
+                            if (flagTrigger != null && (interrupted != null || !DashcamController.state.value.isPostTriggerCapturing)) {
+                                val telemetry = interrupted?.telemetry ?: pendingFlagTelemetry
                                     ?: appContainer.telemetryTracker.currentSnapshot()
-                                val forceImmediate = pendingForceImmediateAnpr
-                                val isPriority = pendingIsPriorityAccident
-                                pendingFlagTrigger = null
-                                pendingFlagTelemetry = null
-                                pendingForceImmediateAnpr = false
-                                pendingIsPriorityAccident = false
+                                val forceImmediate = interrupted?.forceImmediate ?: pendingForceImmediateAnpr
+                                val isPriority = interrupted?.priority ?: pendingIsPriorityAccident
+                                val eventId = interrupted?.eventId ?: pendingFlagEventId
+                                if (interrupted == null) {
+                                    pendingFlagTrigger = null
+                                    pendingFlagTelemetry = null
+                                    pendingForceImmediateAnpr = false
+                                    pendingIsPriorityAccident = false
+                                }
 
-                                val validFile = if (!finalizeError && segmentFile.exists() && segmentFile.length() > 1024L) {
-                                    segmentFile
+                                val validFile = if (canPreserveOutput && segmentFile.exists() && segmentFile.length() > 1024L) {
+                                    if (BuildConfig.INTERNAL_TESTING) {
+                                        holdEventSegment(segmentFile, eventId)
+                                    } else segmentFile
                                 } else {
                                     null
                                 }
-                                processFlaggedClip(validFile, telemetry, flagTrigger, forceImmediate, isPriority)
-                            } else if (!finalizeError) {
+                                if (BuildConfig.INTERNAL_TESTING && validFile == null) {
+                                    val message = "Flagged recording unavailable or invalid; no unrelated clip was substituted."
+                                    Log.e("RoadWatch", message)
+                                    DashcamController.updateState {
+                                        if (eventId != pendingFlagEventId) it else
+                                        it.copy(isFlagPending = false, isPostTriggerCapturing = false,
+                                            lastCaptureSummary = message,
+                                            activeEmergencyAlert = it.activeEmergencyAlert?.copy(
+                                                isProcessingPriority = false, statusText = message))
+                                    }
+                                    DashcamController.emitEvent(DashcamServiceEvent.AutoCapturedToast(message))
+                                } else {
+                                    processFlaggedClip(validFile, telemetry, flagTrigger, forceImmediate, isPriority, eventId)
+                                }
+                            } else if (canPreserveOutput) {
+                                val completedFile = if (BuildConfig.INTERNAL_TESTING &&
+                                    pendingFlagTrigger != null && DashcamController.state.value.isPostTriggerCapturing
+                                ) holdEventSegment(segmentFile, pendingFlagEventId) else segmentFile
                                 appContainer.rollingBufferManager.registerCompletedSegment(
-                                    segmentFile = segmentFile,
-                                    maxRingSizeGb = latestSettings.ringBufferSizeGb
+                                    segmentFile = completedFile,
+                                    maxRingSizeGb = latestSettings.ringBufferSizeGb,
+                                    activeFile = if (BuildConfig.INTERNAL_TESTING) activeChunkFile else null
                                 )
                                 // 1-Frame Stationary Indoor / Covered-Lens Vision Sanity Gate:
                                 // If recording passively at 0-5 km/h (outside explicit manual test & cool < 38°C),
                                 // check 1 frame so desk/room/pocket never burns battery or disk!
                                 val currentSpeed = appContainer.telemetryTracker.telemetry.value.speedKmh
                                 if (!DashcamController.isAndroidAutoConnected &&
+                                    !BuildConfig.INTERNAL_TESTING &&
                                     !drivingGate.isExplicitUserOverrideActive() &&
                                     !isThermalAiShedActive &&
                                     currentSpeed < 5.0f
@@ -1449,7 +1571,7 @@ class DashcamForegroundService : LifecycleService() {
                                     runOneFrameIndoorSanityCheck(segmentFile, currentSpeed)
                                 }
                                 // If plugged into car charger AND phone is cool (< 37.5C), lazily scan old chunks before rollover!
-                                if (latestSettings.backgroundRingAiEnabled &&
+                                if (!BuildConfig.INTERNAL_TESTING && latestSettings.backgroundRingAiEnabled &&
                                     DriveRingScannerWorker.isDeviceCharging(this@DashcamForegroundService) &&
                                     DriveRingScannerWorker.readBatteryTempCelsius(this@DashcamForegroundService) <
                                     DriveRingScannerWorker.MAX_BG_SCAN_TEMP_C
@@ -1464,24 +1586,13 @@ class DashcamForegroundService : LifecycleService() {
 
                 val totalSeconds = (RollingBufferManager.SEGMENT_DURATION_MS / 1000L).toInt()
                 for (sec in 1..totalSeconds) {
+                    if (BuildConfig.INTERNAL_TESTING) delay(1_000L)
                     if (finalized || !isActive) break
-                    // Write 1 Hz synchronized telemetry sample into the chunk's .jsonl sidecar!
                     val snap = appContainer.telemetryTracker.currentSnapshot()
                     val peakG = sensorMonitor?.consumePeakGForce() ?: 0f
-                    TelemetrySidecarStore.appendSample(
-                        sidecarFile = sidecarFile,
-                        sample = TelemetrySidecarStore.TelemetrySample(
-                            offsetMs = sec * 1_000L,
-                            epochMs = snap.timestampMillis,
-                            lat = snap.latitude,
-                            lng = snap.longitude,
-                            speedKmh = snap.speedKmh,
-                            bearing = snap.bearingDegrees,
-                            hasBearing = snap.hasBearing,
-                            roadSide = snap.roadSideReference,
-                            gForce = peakG
-                        )
-                    )
+                    appendRecordingTelemetry(sidecarFile, if (BuildConfig.INTERNAL_TESTING) {
+                        (SystemClock.elapsedRealtime() - segmentStartedElapsedMs).coerceAtLeast(0L)
+                    } else sec * 1_000L, snap, peakG)
                     val bytesNow = runCatching { segmentFile.length() }.getOrDefault(0L)
                     val completedCount = appContainer.rollingBufferManager.countCompletedSegments(segmentFile)
                     DashcamController.updateState {
@@ -1494,7 +1605,7 @@ class DashcamForegroundService : LifecycleService() {
                             isCameraBlockedByOs = false
                         )
                     }
-                    delay(1_000L)
+                    if (!BuildConfig.INTERNAL_TESTING) delay(1_000L)
                 }
 
                 if (!finalized) {
@@ -1505,14 +1616,15 @@ class DashcamForegroundService : LifecycleService() {
                         waited++
                     }
                 }
-                activeChunkFile = null
+                if (!BuildConfig.INTERNAL_TESTING || activeChunkFile == segmentFile) activeChunkFile = null
 
                 if (finalizeError && isActive) {
                     delay(350L)
                 }
 
-                // Execute deferred seamless thermal step-down cleanly at chunk boundary (zero lost frames!)
-                if (pendingThermalPipelineRebind && isActive && !isThermalCameraPaused) {
+                if (pendingThermalPipelineRebind && isActive && !isThermalCameraPaused &&
+                    (!BuildConfig.INTERNAL_TESTING || !DashcamController.state.value.isPostTriggerCapturing)
+                ) {
                     pendingThermalPipelineRebind = false
                     if (needsCameraHardwareNow()) {
                         bindCameraAndConfigurePipeline(latestSettings)
@@ -1536,6 +1648,44 @@ class DashcamForegroundService : LifecycleService() {
      * If an indoor room (couch/TV/laptop/desk) or covered lens/pocket is detected at < 5 km/h,
      * automatically pauses passive recording (0 mW camera ISP) until real vehicle movement resumes.
      */
+    private fun holdEventSegment(segment: File, eventId: String): File {
+        try {
+            InternalEventRetention.hold(segment, eventId, System.currentTimeMillis())
+        } catch (error: java.io.IOException) {
+            Log.e("RoadWatch", "Temporary raw protection failed; attempting immediate Vault save.", error)
+            DashcamController.emitEvent(DashcamServiceEvent.AutoCapturedToast(
+                "Temporary raw protection unavailable; check the saved clip."
+            ))
+        }
+        return segment
+    }
+
+    private fun appendRecordingTelemetry(
+        sidecarFile: File,
+        offsetMs: Long,
+        snap: TelemetrySnapshot,
+        peakG: Float
+    ) {
+        TelemetrySidecarStore.appendSample(
+            sidecarFile,
+            TelemetrySidecarStore.TelemetrySample(
+                offsetMs = offsetMs, epochMs = snap.timestampMillis,
+                lat = snap.latitude, lng = snap.longitude, speedKmh = snap.speedKmh,
+                bearing = snap.bearingDegrees, hasBearing = snap.hasBearing,
+                roadSide = if (BuildConfig.INTERNAL_TESTING) "Unverified road-side reference" else snap.roadSideReference,
+                gForce = peakG,
+                hasSpeed = BuildConfig.INTERNAL_TESTING && snap.hasSpeed,
+                speedAgeMillis = if (BuildConfig.INTERNAL_TESTING) snap.speedAgeMillis else null,
+                speedAccuracyMetersPerSecond = if (BuildConfig.INTERNAL_TESTING) snap.speedAccuracyMetersPerSecond else null,
+                locationAccuracyMeters = if (BuildConfig.INTERNAL_TESTING) snap.locationAccuracyMeters else null,
+                lastFixTimestampMillis = if (BuildConfig.INTERNAL_TESTING) snap.lastFixTimestampMillis else 0L,
+                hasLocationFix = BuildConfig.INTERNAL_TESTING && snap.hasLocationFix,
+                isEstimatedOffline = BuildConfig.INTERNAL_TESTING && snap.isEstimatedOffline,
+                fixProvider = if (BuildConfig.INTERNAL_TESTING) snap.fixProvider else null
+            )
+        )
+    }
+
     private fun runOneFrameIndoorSanityCheck(segmentFile: File, speedKmh: Float) {
         if (!segmentFile.exists() || segmentFile.length() < 8 * 1024L) return
         val appCtx = applicationContext
@@ -1677,7 +1827,9 @@ class DashcamForegroundService : LifecycleService() {
         detailNote: String? = null
     ) {
         // Priority Accident always preempts any normal violation flag & overrides Safe Zones!
-        activeChunkFile?.let { appContainer.rollingBufferManager.pinChunk(it) }
+        if (!BuildConfig.INTERNAL_TESTING) {
+            activeChunkFile?.let { appContainer.rollingBufferManager.pinChunk(it) }
+        }
         drivingGate.setExplicitUserOverride(true)
         ensureRollingLoopMatchesDrivingState()
 
@@ -1784,6 +1936,7 @@ class DashcamForegroundService : LifecycleService() {
         // 5. Lock 30s pre + 15s post and jump directly to front of immediate priority processing!
         postTriggerJob?.cancel()
         pendingFlagTrigger = triggerSource
+        if (BuildConfig.INTERNAL_TESTING) pendingFlagEventId = java.util.UUID.randomUUID().toString()
         pendingFlagTelemetry = rawTelemetry
         pendingForceImmediateAnpr = true
         pendingIsPriorityAccident = true
@@ -1845,6 +1998,7 @@ class DashcamForegroundService : LifecycleService() {
         }
 
         pendingFlagTrigger = triggerSource
+        if (BuildConfig.INTERNAL_TESTING) pendingFlagEventId = java.util.UUID.randomUUID().toString()
         pendingFlagTelemetry = appContainer.telemetryTracker.currentSnapshot()
         pendingForceImmediateAnpr = forceImmediateAnpr
         pendingIsPriorityAccident = triggerSource.isAccidentPriority
@@ -1906,7 +2060,8 @@ class DashcamForegroundService : LifecycleService() {
         telemetry: TelemetrySnapshot,
         triggerSource: TriggerSource,
         forceImmediateAnpr: Boolean,
-        isPriorityAccident: Boolean = triggerSource.isAccidentPriority
+        isPriorityAccident: Boolean = triggerSource.isAccidentPriority,
+        eventId: String = pendingFlagEventId
     ) {
         // Use Application-level non-cancellable ioScope so unplugging Android Auto or stopping
         // DashcamForegroundService right after flagging NEVER cancels an in-flight save!
@@ -1916,16 +2071,18 @@ class DashcamForegroundService : LifecycleService() {
             // Foreground phone Manual Flags & Priority Accidents ALWAYS analyze immediately and open Review!
             // Android Auto & background G-sensor triggers save MP4 immediately to Photos + Vault and analyze silently.
             val isForegroundPhoneManual = triggerSource == TriggerSource.MANUAL && DashcamController.isAppInForeground
-            val shouldDeferAnpr = !isPriorityAccident &&
+            val shouldDeferAnpr = BuildConfig.INTERNAL_TESTING || (!isPriorityAccident &&
                 !isForegroundPhoneManual &&
                 settings.deferredAnprWhileDriving &&
-                !forceImmediateAnpr
+                !forceImmediateAnpr)
             val targetDurationMs = if (isPriorityAccident) 45_000L else 35_000L
 
             runCatching {
+                var preservedSources = emptyList<File>()
                 val lockedClip = appContainer.rollingBufferManager.lockIncidentSegments(
                     justFinishedSegment = segmentFile,
-                    targetDurationMs = targetDurationMs
+                    targetDurationMs = targetDurationMs,
+                    onPreservedSources = { preservedSources = it }
                 ) ?: throw IllegalStateException("Camera warming up — tap Flag again in 2 seconds.")
 
                 if (shouldDeferAnpr) {
@@ -1933,20 +2090,37 @@ class DashcamForegroundService : LifecycleService() {
                         videoFile = lockedClip,
                         telemetry = telemetry,
                         triggerSource = triggerSource,
-                        isPriorityAccident = false,
-                        isProtected = false
+                        isPriorityAccident = BuildConfig.INTERNAL_TESTING && isPriorityAccident,
+                        isProtected = BuildConfig.INTERNAL_TESTING && isPriorityAccident
                     )
+                    if (BuildConfig.INTERNAL_TESTING) {
+                        for (source in preservedSources) {
+                            try {
+                                InternalEventRetention.release(source, eventId, System.currentTimeMillis())
+                            } catch (error: java.io.IOException) {
+                                Log.w("RoadWatch", "Clip saved; temporary event hold cleanup failed and will expire.", error)
+                            }
+                        }
+                    }
                     val retentionText = if (settings.retentionDays > 0) {
                         "auto-deletes in ${settings.retentionDays}d"
                     } else {
                         "kept in Photos"
                     }
-                    val summary = "✓ ${triggerSource.label} saved to Photos & Vault ($retentionText)"
+                    val summary = if (BuildConfig.INTERNAL_TESTING) {
+                        "Internal: ${triggerSource.label} saved; review when parked and cool"
+                    } else "✓ ${triggerSource.label} saved to Photos & Vault ($retentionText)"
                     DashcamController.updateState {
-                        it.copy(
+                        if (BuildConfig.INTERNAL_TESTING && eventId != pendingFlagEventId) it else it.copy(
                             isFlagPending = false,
                             isPostTriggerCapturing = false,
-                            lastCaptureSummary = summary
+                            lastCaptureSummary = summary,
+                            activeEmergencyAlert = if (BuildConfig.INTERNAL_TESTING && isPriorityAccident) {
+                                it.activeEmergencyAlert?.copy(
+                                    isProcessingPriority = false, incidentId = savedId,
+                                    statusText = "Protected clip saved; analysis deferred to protect battery"
+                                )
+                            } else it.activeEmergencyAlert
                         )
                     }
                     DashcamController.emitEvent(DashcamServiceEvent.AutoCapturedToast(summary))
@@ -1954,7 +2128,9 @@ class DashcamForegroundService : LifecycleService() {
 
                     // Kick off lightweight background plate + lane-cutting extraction right away ONLY when phone is cool (< 38.0°C)
                     // so battery stays protected in Indian daytime heat!
-                    if (DriveRingScannerWorker.readBatteryTempCelsius(appCtx) < ThermalShieldPolicy.AI_SHED_ENTER_C) {
+                    if (!BuildConfig.INTERNAL_TESTING &&
+                        DriveRingScannerWorker.readBatteryTempCelsius(appCtx) < ThermalShieldPolicy.AI_SHED_ENTER_C
+                    ) {
                         appContainer.ioScope.launch {
                             runCatching {
                                 appContainer.incidentProcessor.analyzePendingIncident(savedId)
@@ -2025,7 +2201,7 @@ class DashcamForegroundService : LifecycleService() {
             }.onFailure { err ->
                 val errMsg = err.localizedMessage ?: "Failed to save incident clip."
                 DashcamController.updateState { st ->
-                    st.copy(
+                    if (BuildConfig.INTERNAL_TESTING && eventId != pendingFlagEventId) st else st.copy(
                         isFlagPending = false,
                         isPostTriggerCapturing = false,
                         isProcessing = false,
